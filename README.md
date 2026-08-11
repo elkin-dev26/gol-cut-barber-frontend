@@ -5,4 +5,4 @@
 * **Programa:** Análisis y Desarrollo de Software - SENA
 * **Proyecto Formativo:** Gol Cut Barber
 * **Modulo Front-End:** Agendamiento de Citas
-* **Repositorio GitHub:** https://github.com/TU_USUARIO/gol-cut-barber-frontend
+* **Repositorio GitHub:** https://github.com/elkin-dev26/gol-cut-barber-frontend.git
