@@ -1,5 +1,39 @@
 # Getting Started with Create React App
 
+## Cambios de administración y despliegue
+
+- El nombre global de la plataforma y el WhatsApp de soporte se configuran desde el panel del desarrollador.
+- Cada barbería y perfil independiente tiene un código público visible en el panel del desarrollador. El cliente puede buscar ese código para abrir únicamente ese establecimiento.
+- Los bloqueos de agenda de un administrador se guardan por sede. El desarrollador puede pausar la licencia o aplicar/quitar un bloqueo técnico de forma independiente para cada sede o perfil independiente.
+- Una cuenta bloqueada solo puede solicitar su activación por WhatsApp desde la pantalla de acceso restringido.
+
+Para desplegar desde la raíz del repositorio en Vercel, `vercel.json` compila esta aplicación y publica las funciones de `api/`.
+
+## Configuración de Supabase
+
+1. Crea un proyecto de Supabase y ejecuta `supabase/schema.sql` en el SQL Editor.
+2. Crea el usuario del desarrollador en **Authentication → Users** y confirma su correo. Copia su UUID y registra su perfil desde el SQL Editor:
+
+   ```sql
+   insert into public.user_profiles (id, role, display_name, username, tenant_id, entity_id)
+   values ('UUID_DEL_USUARIO', 'developer', 'Desarrollador', 'developer', null, null);
+   ```
+
+3. Configura estas variables en Vercel. No publiques ni compartas `SUPABASE_SERVICE_ROLE_KEY`.
+
+   | Variable | Uso |
+   | --- | --- |
+   | `REACT_APP_SUPABASE_URL` | URL del proyecto Supabase, incluida en el frontend |
+   | `REACT_APP_SUPABASE_ANON_KEY` | Clave pública anon de Supabase, incluida en el frontend |
+   | `SUPABASE_URL` | La misma URL, para las funciones del servidor |
+   | `SUPABASE_ANON_KEY` | La misma clave pública, para validar sesiones |
+   | `SUPABASE_SERVICE_ROLE_KEY` | Clave privada de servidor; nunca usar el prefijo `REACT_APP_` |
+   | `APP_ORIGIN` | Dominio exacto de la aplicación en Vercel (opcional, protege el endpoint de reservas) |
+
+4. Despliega de nuevo después de agregar las variables. Las cuentas antiguas que solo existían en `localStorage` deben crearse de nuevo desde el panel del desarrollador o del administrador; no se migran contraseñas locales.
+
+El nombre global de la plataforma, el inicio de sesión, perfiles, códigos públicos y reservas nuevas usan Supabase. Las reservas se guardan en la base de datos, pero no se envían avisos de citas por WhatsApp ni correo. El correo que se solicita al crear una cuenta es únicamente para iniciar sesión. Otros módulos de demostración todavía guardan parte de su estado en `localStorage` y no se sincronizan entre dispositivos.
+
 This project was bootstrapped with [Create React App](https://github.com/facebook/create-react-app).
 
 ## Available Scripts
