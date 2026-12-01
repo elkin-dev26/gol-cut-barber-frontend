@@ -146,6 +146,10 @@ const inactivoPorDias = (account, now = Date.now(), days = 30) => {
 const fechaLocalIso = (date = new Date()) => (
   new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 10)
 );
+const fueraDelHorarioHabitual = (date = new Date()) => {
+  const minutes = date.getHours() * 60 + date.getMinutes();
+  return minutes < 8 * 60 || minutes >= 20 * 60;
+};
 const citaCuentaComoConfirmada = (cita) => (
   ['confirmada', 'confirmed', 'completada', 'completed'].includes(cita.estado || cita.status)
 );
@@ -170,10 +174,45 @@ export default function App() {
   const [activeRole, setActiveRole] = useState('cliente');
   const [isLoginOpen, setIsLoginOpen] = useState(false);
   const [usuarioAutenticado, setUsuarioAutenticado] = useState(null);
+  const [appActivityError, setAppActivityError] = useState('');
   const [currentTime, setCurrentTime] = useState(Date.now());
   const [tenantVistaDesarrolladorId, setTenantVistaDesarrolladorId] = useState(null);
   const [perfilVistaDesarrolladorId, setPerfilVistaDesarrolladorId] = useState(null);
   const platformSettingsRevision = useRef(0);
+  const outOfHoursActivityAt = useRef(0);
+
+  useEffect(() => {
+    const barber = usuarioAutenticado?.barberoObj;
+    if (!supabaseConfigured || activeRole !== 'barbero' || usuarioAutenticado?.role !== 'barbero'
+      || !barber?.id || !barber?.sedeId || barber.outOfHoursPaused
+    ) return undefined;
+
+    const recordActivity = () => {
+      const occurredAt = new Date();
+      if (!fueraDelHorarioHabitual(occurredAt) || Date.now() - outOfHoursActivityAt.current < 15 * 60 * 1000) return;
+      outOfHoursActivityAt.current = Date.now();
+      registrarAuditoriaFrontend({
+        tenantId: barber.sedeId,
+        actor: { nombre: barber.nombre, role: 'barber' },
+        actionType: 'barber_out_of_hours_activity',
+        details: {
+          target_id: barber.id,
+          target_name: barber.nombre,
+          tenant_id: barber.sedeId,
+          activity_at: occurredAt.toISOString(),
+          usual_hours_local: { opens_at: '08:00', closes_at: '20:00' }
+        }
+      }).then(() => setAppActivityError(''))
+        .catch(error => setAppActivityError(`No se pudo registrar la actividad fuera de horario: ${error.message}`));
+    };
+
+    document.addEventListener('pointerdown', recordActivity);
+    document.addEventListener('keydown', recordActivity);
+    return () => {
+      document.removeEventListener('pointerdown', recordActivity);
+      document.removeEventListener('keydown', recordActivity);
+    };
+  }, [activeRole, usuarioAutenticado]);
 
   const [usernameInput, setUsernameInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
@@ -769,6 +808,7 @@ export default function App() {
         estado: 'Activo',
         pausado: !entity.active,
         accessBlocked: entity.access_blocked,
+        outOfHoursPaused: Boolean(staff?.out_of_hours_paused ?? entity.out_of_hours_paused),
         showPlanInfo: staff?.show_plan_info ?? entity.show_plan_info ?? false,
         uiMode: staff?.ui_mode || entity.ui_mode || 'full',
         maxBarbers: Number(staff?.max_barbers ?? entity.max_barbers) || 4,
@@ -1110,6 +1150,18 @@ export default function App() {
         </div>
       )}
 
+      <PlatformNoticeBanner
+        tenantId={usuarioAutenticado?.tenantObj?.id
+          || usuarioAutenticado?.barberoObj?.sedeId
+          || usuarioAutenticado?.perfilIndepObj?.sedeId
+          || usuarioAutenticado?.perfilIndepObj?.id}
+        userId={usuarioAutenticado?.id
+          || usuarioAutenticado?.tenantObj?.authUserId
+          || usuarioAutenticado?.barberoObj?.authUserId
+          || usuarioAutenticado?.perfilIndepObj?.authUserId}
+      />
+      {appActivityError && <p role="alert" style={{ maxWidth: '1280px', width: 'calc(100% - 32px)', margin: '0 auto 8px', boxSizing: 'border-box', backgroundColor: '#7f1d1d', color: '#fecaca', borderRadius: '6px', padding: '8px', fontSize: '11px' }}>{appActivityError}</p>}
+
       <main style={{ maxWidth: '1280px', width: '100%', margin: '0 auto', padding: '16px', flex: 1, boxSizing: 'border-box' }}>
         {cuentaSesionBloqueada ? (
           <VistaCuentaBloqueada usuario={usuarioAutenticado} suscripcionVencida={suscripcionSesionVencida} devConfig={devConfig} onCerrarSesion={handleCerrarSesion} />
@@ -1141,6 +1193,7 @@ export default function App() {
             devConfig={devConfig}
             licenciaVencida={cuentaBloqueada(sedeBarberoAutenticado)}
             uiMode={sedeBarberoAutenticado?.uiMode || 'full'}
+            outOfHoursPaused={Boolean(usuarioAutenticado?.barberoObj?.outOfHoursPaused)}
             incentivos={incentivos}
             activeRole={activeRole}
             isDeveloperView={isDeveloperView}
@@ -1442,6 +1495,70 @@ function MembershipInfoCard({ planName, priceCop, expiresAt, maxBarbers, support
         </div>
       )}
     </section>
+  );
+}
+
+function PlatformNoticeBanner({ tenantId, userId }) {
+  const [notices, setNotices] = useState([]);
+  const [error, setError] = useState('');
+  const [dismissedIds, setDismissedIds] = useState([]);
+
+  useEffect(() => {
+    if (!supabaseConfigured) return undefined;
+    let active = true;
+    const filters = ['target_scope.eq.all'];
+    if (tenantId) filters.push(`target_tenant_id.eq.${tenantId}`);
+    if (userId) filters.push(`target_user_id.eq.${userId}`);
+    supabase
+      .from('platform_notices')
+      .select('id,title,message,level,target_scope,target_tenant_id,target_user_id,is_active,created_at')
+      .eq('is_active', true)
+      .or(filters.join(','))
+      .order('created_at', { ascending: false })
+      .limit(10)
+      .then(({ data, error: queryError }) => {
+        if (queryError) throw queryError;
+        if (!active) return;
+        setNotices((data || []).filter(notice => (
+          notice.target_scope === 'all'
+          || (tenantId && notice.target_tenant_id === tenantId)
+          || (userId && notice.target_user_id === userId)
+        )));
+        setError('');
+      })
+      .catch(queryError => {
+        if (active) setError(queryError.message || 'No se pudieron cargar los avisos de plataforma.');
+      });
+    return () => {
+      active = false;
+    };
+  }, [tenantId, userId]);
+
+  const colors = {
+    info: { border: '#3b82f6', text: '#bfdbfe' },
+    warning: { border: '#f59e0b', text: '#fde68a' },
+    urgent: { border: '#ef4444', text: '#fecaca' }
+  };
+  const visibleNotices = notices.filter(notice => !dismissedIds.includes(notice.id));
+
+  return (
+    <div style={{ display: 'grid', gap: '8px', marginBottom: visibleNotices.length || error ? '12px' : 0 }}>
+      {visibleNotices.map(notice => {
+        const color = colors[notice.level] || colors.info;
+        return (
+          <aside key={notice.id} role="status" style={{ backgroundColor: '#0f172a', border: `1px solid ${color.border}`, borderRadius: '8px', padding: '10px 12px', color: color.text }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px' }}>
+              <div>
+                <strong style={{ fontSize: '12px' }}>{notice.title}</strong>
+                <p style={{ margin: '4px 0 0', fontSize: '11px' }}>{notice.message}</p>
+              </div>
+              <button type="button" aria-label={`Cerrar aviso: ${notice.title}`} onClick={() => setDismissedIds(current => [...current, notice.id])} style={{ alignSelf: 'flex-start', border: 0, background: 'transparent', color: color.text, cursor: 'pointer' }}>×</button>
+            </div>
+          </aside>
+        );
+      })}
+      {error && <p role="alert" style={{ margin: 0, padding: '8px', backgroundColor: '#7f1d1d', color: '#fecaca', borderRadius: '6px', fontSize: '11px' }}>{error}</p>}
+    </div>
   );
 }
 
@@ -1968,7 +2085,7 @@ function VistaCliente({ barberos, tenants, perfilesIndependientes, servicios, ci
   );
 }
 
-function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onEliminarCita, servicios, onCerrarSesion, devConfig, licenciaVencida, incentivos, activeRole, tenantPrincipal, tenants, isDeveloperView, onAppointmentReceived }) {
+function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onEliminarCita, servicios, onCerrarSesion, devConfig, licenciaVencida, outOfHoursPaused = false, incentivos, activeRole, tenantPrincipal, tenants, isDeveloperView, onAppointmentReceived }) {
   const [servicioRapido, setServicioRapido] = useState(servicios[0]?.nombre || '');
   const [precioRapido, setPrecioRapido] = useState(servicios[0]?.precio || 25000);
   const [metodoPagoSeleccionado, setMetodoPagoSeleccionado] = useState('efectivo');
@@ -2033,6 +2150,25 @@ function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onE
           </a>
         )}
       </div>
+    );
+  }
+
+  if (outOfHoursPaused) {
+    const transitionMessage = `Hola, soy ${barberoActual?.nombre || 'barbero'} y deseo solicitar mi transición a Barbero Independiente conservando mi correo actual de Supabase Auth.`;
+    const independentRequestUrl = `https://wa.me/${devConfig?.whatsappSoporte || '573001234567'}?text=${encodeURIComponent(transitionMessage)}`;
+    return (
+      <section role="status" style={{ backgroundColor: '#0f172a', border: '1px solid #f59e0b', borderRadius: '14px', padding: '24px', textAlign: 'center', maxWidth: '560px', margin: '36px auto' }}>
+        <Clock style={{ width: '42px', height: '42px', color: '#fbbf24', margin: '0 auto 12px' }} />
+        <h2 style={{ color: '#fbbf24', margin: '0 0 8px', fontSize: '18px' }}>Pausa por actividad fuera del horario habitual</h2>
+        <p style={{ color: '#cbd5e1', fontSize: '12px', lineHeight: 1.6 }}>
+          El administrador pausó el acceso vinculado por uso fuera del horario de su barbería. Esta pausa es independiente del pago o bloqueo de silla.
+          Puedes solicitar el cambio a Barbero Independiente para operar con tu propio perfil y conservar el espacio de autogestión.
+        </p>
+        <a href={independentRequestUrl} target="_blank" rel="noopener noreferrer" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', backgroundColor: '#059669', color: '#fff', textDecoration: 'none', padding: '10px 14px', borderRadius: '7px', fontWeight: 'bold', fontSize: '12px' }}>
+          <MessageCircle style={{ width: '15px', height: '15px' }} /> Solicitar transición a Barbero Independiente
+        </a>
+        <button type="button" onClick={onCerrarSesion} style={{ display: 'block', margin: '12px auto 0', backgroundColor: '#334155', color: '#fff', border: 0, borderRadius: '6px', padding: '8px 12px', cursor: 'pointer' }}>Salir</button>
+      </section>
     );
   }
 
@@ -2650,6 +2786,9 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
   const [tab, setTab] = useState('resumen');
   const isDeveloperView = usuario?.role === 'superadmin';
   const isBasicMode = uiMode === 'basic';
+  const [outsideHoursEvents, setOutsideHoursEvents] = useState([]);
+  const [outsideHoursError, setOutsideHoursError] = useState('');
+  const [outsideHoursSavingId, setOutsideHoursSavingId] = useState('');
   const [newBarberPlan, setNewBarberPlan] = useState(defaultSubscriptionPlan);
   const tenantActivo = tenantActualParaAdmin || tenantPrincipal;
   const maxBarbersForTenant = Number(tenantActivo?.maxBarbers) || 4;
@@ -2683,6 +2822,82 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
   useEffect(() => {
     if (isBasicMode && !['resumen', 'barberos', 'servicios'].includes(tab)) setTab('resumen');
   }, [isBasicMode, tab]);
+
+  useEffect(() => {
+    if (!supabaseConfigured || !tenantActivo?.id) return undefined;
+    let active = true;
+    const loadOutsideHoursEvents = async () => {
+      const { data, error } = await supabase
+        .from('audit_logs')
+        .select('id,actor_name,action_type,details_before_after,created_at')
+        .eq('tenant_id', tenantActivo.id)
+        .in('action_type', ['barber_out_of_hours_activity', 'barber_out_of_hours_paused', 'barber_out_of_hours_resumed'])
+        .order('created_at', { ascending: false })
+        .limit(30);
+      if (error) throw error;
+      if (active) {
+        setOutsideHoursEvents(data || []);
+        setOutsideHoursError('');
+      }
+    };
+    loadOutsideHoursEvents().catch(error => {
+      if (active) setOutsideHoursError(error.message || 'No se pudieron cargar las alertas de horario.');
+    });
+    const timer = window.setInterval(() => {
+      loadOutsideHoursEvents().catch(error => {
+        if (active) setOutsideHoursError(error.message || 'No se pudieron actualizar las alertas de horario.');
+      });
+    }, 30000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [tenantActivo?.id]);
+
+  const cambiarPausaFueraHorario = async (barber) => {
+    const pause = !barber.outOfHoursPaused;
+    if (pause && !window.confirm(`¿Pausar el acceso vinculado de ${barber.nombre} por uso fuera del horario habitual? Esto no modifica pago, vencimiento ni bloqueo de silla.`)) return;
+    if (supabaseConfigured && !barber.authUserId) {
+      setOutsideHoursError('No se encontró el perfil de Supabase del barbero para guardar esta pausa.');
+      return;
+    }
+    setOutsideHoursSavingId(barber.id);
+    setOutsideHoursError('');
+    try {
+      if (supabaseConfigured) {
+        const { data, error } = await supabase
+          .from('user_profiles')
+          .update({ out_of_hours_paused: pause })
+          .eq('id', barber.authUserId)
+          .select('id')
+          .maybeSingle();
+        if (error) throw error;
+        if (!data) throw new Error('No se encontró el perfil del barbero para actualizar la pausa.');
+      }
+      setBarberos(current => current.map(item => item.id === barber.id
+        ? { ...item, outOfHoursPaused: pause }
+        : item));
+      try {
+        await registrarAuditoriaFrontend({
+          tenantId: tenantActivo.id,
+          actor: usuario,
+          actionType: pause ? 'barber_out_of_hours_paused' : 'barber_out_of_hours_resumed',
+          details: {
+            target_id: barber.id,
+            target_name: barber.nombre,
+            tenant_id: tenantActivo.id,
+            out_of_hours_paused: pause
+          }
+        });
+      } catch (auditError) {
+        setOutsideHoursError(`La pausa se guardó, pero no se pudo registrar en auditoría: ${auditError.message}`);
+      }
+    } catch (error) {
+      setOutsideHoursError(error.message || 'No se pudo actualizar la pausa por horario.');
+    } finally {
+      setOutsideHoursSavingId('');
+    }
+  };
 
   const [nuevoUserAdmin, setNuevoUserAdmin] = useState(tenantActivo.usernameAdmin || credencialesAdmin.username);
   const [nuevoPassAdmin, setNuevoPassAdmin] = useState(tenantActivo.passwordAdmin || credencialesAdmin.password);
@@ -2850,6 +3065,16 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
           return;
         }
       }
+      try {
+        await registrarAuditoriaFrontend({
+          tenantId: tenantActivo.id,
+          actor: usuario,
+          actionType: 'barber_deleted',
+          details: { target_id: barberId, target_name: nombreBarbero, tenant_id: tenantActivo.id }
+        });
+      } catch (error) {
+        setOutsideHoursError(`La cuenta se desactivó, pero no se pudo registrar la baja en auditoría: ${error.message}`);
+      }
       setBarberos(current => current.filter(b => b.id !== barberId));
       alert(`Cuenta de ${nombreBarbero} desactivada. El historial de citas se conservó.`);
     }
@@ -2993,6 +3218,17 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
       }
     }
 
+    try {
+      await registrarAuditoriaFrontend({
+        tenantId: tenantActivo.id,
+        actor: usuario,
+        actionType: 'barber_created',
+        details: { target_id: entityId, target_name: nuevoNombreBarbero.trim(), tenant_id: tenantActivo.id }
+      });
+    } catch (error) {
+      setOutsideHoursError(`El barbero se creó, pero no se pudo registrar el alta en auditoría: ${error.message}`);
+    }
+
     setBarberos([...barberos, {
       id: entityId,
       entityId,
@@ -3106,6 +3342,22 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
           Sin actividad por 30 días o más: {barberosInactivos.map(barber => barber.nombre).join(', ')}.
         </div>
       )}
+      {outsideHoursEvents.length > 0 && (
+        <section aria-label="Alertas de actividad fuera de horario" style={{ backgroundColor: '#0f172a', border: '1px solid #f59e0b', borderRadius: '8px', padding: '12px' }}>
+          <h3 style={{ margin: '0 0 8px', color: '#fbbf24', fontSize: '13px' }}>Avisos de uso fuera del horario habitual</h3>
+          {outsideHoursEvents.filter(event => event.action_type === 'barber_out_of_hours_activity').slice(0, 5).map(event => {
+            const details = typeof event.details_before_after === 'string'
+              ? (() => { try { return JSON.parse(event.details_before_after); } catch { return {}; } })()
+              : (event.details_before_after || {});
+            return (
+              <p key={event.id} style={{ margin: '4px 0', color: '#fde68a', fontSize: '11px' }}>
+                {details.target_name || event.actor_name || 'Un barbero'} registró actividad {event.created_at ? `el ${new Intl.DateTimeFormat('es-CO', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(event.created_at))}` : 'fuera del horario habitual'}.
+              </p>
+            );
+          })}
+        </section>
+      )}
+      {outsideHoursError && <p role="alert" style={{ margin: 0, backgroundColor: '#7f1d1d', color: '#fecaca', borderRadius: '6px', padding: '8px', fontSize: '11px' }}>{outsideHoursError}</p>}
 
       <div style={{ backgroundColor: '#0f172a', padding: '6px', borderRadius: '8px', border: '1px solid rgba(245, 158, 11, 0.3)', display: 'flex', gap: '6px', overflowX: 'auto', width: '100%', boxSizing: 'border-box' }}>
         <button type="button" onClick={() => setTab('resumen')} style={{ padding: '8px 12px', background: tab === 'resumen' ? '#f59e0b' : 'transparent', color: tab === 'resumen' ? '#020617' : '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '11px', fontWeight: 'bold', whiteSpace: 'nowrap' }}>Resumen & Ingresos</button>
@@ -3329,9 +3581,13 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
                   <p style={{ margin: '2px 0', fontSize: '10px', color: barberoBloqueado(b, currentTime) ? '#f43f5e' : '#34d399' }}>
                     Estado Cuenta: {cicloDePagoVencido(b, currentTime) ? 'Suscripción vencida' : barberoAccesoAnulado(b) ? 'Anulado / bloqueado' : 'Activo'} · Suscripción: {etiquetaSuscripcion(b, currentTime)} · {inactivoPorDias(b, currentTime) ? 'Sin actividad ≥30 días' : 'Actividad reciente'}
                   </p>
+                  {b.outOfHoursPaused && <p style={{ margin: '4px 0', color: '#fbbf24', fontSize: '10px' }}>Pausa por horario habitual activa; no afecta silla ni pagos.</p>}
                 </div>
                  
                 <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <button type="button" onClick={() => cambiarPausaFueraHorario(b)} disabled={outsideHoursSavingId === b.id} style={{ backgroundColor: b.outOfHoursPaused ? '#065f46' : '#78350f', color: '#fff', border: 'none', padding: '4px 8px', borderRadius: '4px', fontSize: '10px', fontWeight: 'bold', cursor: outsideHoursSavingId === b.id ? 'wait' : 'pointer' }}>
+                    {outsideHoursSavingId === b.id ? 'Guardando…' : b.outOfHoursPaused ? 'Reanudar por horario' : 'Pausar por horario'}
+                  </button>
                   <button type="button" onClick={() => toggleBarberLock(b.id, b.nombre)} disabled={cicloDePagoVencido(b, currentTime)} style={{ backgroundColor: barberoAccesoAnulado(b) ? '#065f46' : '#92400e', color: barberoAccesoAnulado(b) ? '#34d399' : '#fef3c7', border: 'none', padding: '4px 8px', borderRadius: '4px', fontSize: '10px', fontWeight: 'bold', cursor: 'pointer' }}>
                     {cicloDePagoVencido(b, currentTime) ? 'Suscripción vencida' : barberoAccesoAnulado(b) ? 'Activar acceso' : 'Bloquear acceso'}
                   </button>
@@ -3549,6 +3805,24 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
   const [saasPlansLoading, setSaasPlansLoading] = useState(supabaseConfigured);
   const [saasPlansError, setSaasPlansError] = useState('');
   const [saasPlanSaving, setSaasPlanSaving] = useState(false);
+  const [platformNotices, setPlatformNotices] = useState([]);
+  const [platformNoticesError, setPlatformNoticesError] = useState('');
+  const [platformNoticeSaving, setPlatformNoticeSaving] = useState(false);
+  const [noticeTitle, setNoticeTitle] = useState('');
+  const [noticeMessage, setNoticeMessage] = useState('');
+  const [noticeLevel, setNoticeLevel] = useState('info');
+  const [noticeScope, setNoticeScope] = useState('all');
+  const [noticeTenantId, setNoticeTenantId] = useState('');
+  const [noticeUserId, setNoticeUserId] = useState('');
+  const [barberNews, setBarberNews] = useState([]);
+  const [barberNewsError, setBarberNewsError] = useState('');
+  const [seenBarberNewsIds, setSeenBarberNewsIds] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('gol_cut_seen_barber_news') || '[]');
+    } catch {
+      return [];
+    }
+  });
   const [newSaasPlan, setNewSaasPlan] = useState({
     name: '',
     target_role: 'barbershop',
@@ -3642,6 +3916,147 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!supabaseConfigured) return undefined;
+    let active = true;
+    const loadNotices = async () => {
+      const { data, error } = await supabase
+        .from('platform_notices')
+        .select('id,title,message,level,target_scope,target_tenant_id,target_user_id,is_active,created_at')
+        .order('created_at', { ascending: false });
+      if (error) throw error;
+      if (active) {
+        setPlatformNotices(data || []);
+        setPlatformNoticesError('');
+      }
+    };
+    loadNotices().catch(error => {
+      if (active) setPlatformNoticesError(error.message || 'No se pudieron cargar los avisos.');
+    });
+    const timer = window.setInterval(() => {
+      loadNotices().catch(error => {
+        if (active) setPlatformNoticesError(error.message || 'No se pudieron actualizar los avisos.');
+      });
+    }, 30000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!supabaseConfigured) return undefined;
+    let active = true;
+    const loadBarberNews = async () => {
+      const { data, error } = await supabase
+        .from('audit_logs')
+        .select('id,tenant_id,actor_name,action_type,details_before_after,created_at')
+        .in('action_type', ['barber_created', 'barber_deleted', 'barber.created', 'barber.deleted', 'account.updated'])
+        .order('created_at', { ascending: false })
+        .limit(100);
+      if (error) throw error;
+      if (active) {
+        const news = (data || []).filter(event => {
+          if (event.action_type !== 'account.updated') return true;
+          const details = typeof event.details_before_after === 'string'
+            ? (() => { try { return JSON.parse(event.details_before_after); } catch { return {}; } })()
+            : (event.details_before_after || {});
+          return details.target_type === 'barber' && Boolean(details.after?.disabled_at);
+        });
+        setBarberNews(news);
+        setBarberNewsError('');
+      }
+    };
+    loadBarberNews().catch(error => {
+      if (active) setBarberNewsError(error.message || 'No se pudieron cargar las novedades de barberos.');
+    });
+    const timer = window.setInterval(() => {
+      loadBarberNews().catch(error => {
+        if (active) setBarberNewsError(error.message || 'No se pudieron actualizar las novedades de barberos.');
+      });
+    }, 30000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const markBarberNewsSeen = (newsId) => {
+    const updated = seenBarberNewsIds.includes(newsId)
+      ? seenBarberNewsIds
+      : [...seenBarberNewsIds, newsId];
+    try {
+      localStorage.setItem('gol_cut_seen_barber_news', JSON.stringify(updated));
+      setSeenBarberNewsIds(updated);
+    } catch (error) {
+      setBarberNewsError(`No se pudo guardar el estado de lectura: ${error.message}`);
+    }
+  };
+
+  const savePlatformNotice = async (event) => {
+    event.preventDefault();
+    if (!noticeTitle.trim() || !noticeMessage.trim()) return;
+    if (noticeScope === 'tenant' && !noticeTenantId) {
+      setPlatformNoticesError('Selecciona la sede destinataria.');
+      return;
+    }
+    if (noticeScope === 'user' && !noticeUserId) {
+      setPlatformNoticesError('Selecciona el usuario destinatario.');
+      return;
+    }
+    if (!supabaseConfigured) {
+      setPlatformNoticesError('Conecta Supabase para guardar avisos de plataforma.');
+      return;
+    }
+    setPlatformNoticeSaving(true);
+    setPlatformNoticesError('');
+    try {
+      const { data, error } = await supabase
+        .from('platform_notices')
+        .insert({
+          title: noticeTitle.trim(),
+          message: noticeMessage.trim(),
+          level: noticeLevel,
+          target_scope: noticeScope,
+          target_tenant_id: noticeScope === 'tenant' ? noticeTenantId : null,
+          target_user_id: noticeScope === 'user' ? noticeUserId : null,
+          is_active: true
+        })
+        .select('id,title,message,level,target_scope,target_tenant_id,target_user_id,is_active,created_at')
+        .single();
+      if (error) throw error;
+      setPlatformNotices(current => [data, ...current]);
+      setNoticeTitle('');
+      setNoticeMessage('');
+    } catch (error) {
+      setPlatformNoticesError(error.message || 'No se pudo crear el aviso.');
+    } finally {
+      setPlatformNoticeSaving(false);
+    }
+  };
+
+  const togglePlatformNotice = async (notice) => {
+    setPlatformNoticeSaving(true);
+    setPlatformNoticesError('');
+    try {
+      const { data, error } = await supabase
+        .from('platform_notices')
+        .update({ is_active: !notice.is_active })
+        .eq('id', notice.id)
+        .select('id,is_active')
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) throw new Error('No se encontró el aviso para actualizar.');
+      setPlatformNotices(current => current.map(item => item.id === notice.id
+        ? { ...item, is_active: data.is_active }
+        : item));
+    } catch (error) {
+      setPlatformNoticesError(error.message || 'No se pudo actualizar el aviso.');
+    } finally {
+      setPlatformNoticeSaving(false);
+    }
+  };
 
   useEffect(() => {
     if (!supabaseConfigured) return undefined;
@@ -3871,6 +4286,49 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
       alert('Configuración SaaS anterior restaurada y registrada en auditoría.');
     } catch (error) {
       alert(`No se pudo completar o auditar la reversión de emergencia: ${error.message}`);
+    }
+  };
+
+  const handleEmergencyOutOfHoursRevert = async (barber) => {
+    if (!barber?.outOfHoursPaused) return;
+    if (!barber.authUserId) {
+      alert('No se encontró el perfil de Supabase del barbero para revertir la pausa.');
+      return;
+    }
+    if (!window.confirm(`CONDICIÓN EXTREMA: quitar únicamente la pausa por actividad fuera del horario de ${barber.nombre}. No cambiará la silla, pagos, membresía, acceso ni historial. ¿Confirmas?`)) return;
+    try {
+      if (supabaseConfigured) {
+        const { data, error } = await supabase
+          .from('user_profiles')
+          .update({ out_of_hours_paused: false })
+          .eq('id', barber.authUserId)
+          .select('id')
+          .maybeSingle();
+        if (error) throw error;
+        if (!data) throw new Error('No se encontró el perfil para revertir la pausa.');
+      }
+      setBarberos(current => current.map(item => item.id === barber.id
+        ? { ...item, outOfHoursPaused: false }
+        : item));
+      try {
+        await registrarAuditoriaFrontend({
+          tenantId: barber.sedeId,
+          actor: { nombre: 'Desarrollador', role: 'developer' },
+          actionType: 'emergency_out_of_hours_revert',
+          details: {
+            target_id: barber.id,
+            target_name: barber.nombre,
+            tenant_id: barber.sedeId,
+            out_of_hours_paused: false
+          }
+        });
+      } catch (auditError) {
+        alert(`La pausa se revirtió, pero no se pudo registrar la auditoría: ${auditError.message}`);
+        return;
+      }
+      alert('La pausa por horario se revirtió y quedó registrada en auditoría.');
+    } catch (error) {
+      alert(error.message || 'No se pudo revertir la pausa por horario.');
     }
   };
 
@@ -4772,6 +5230,65 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
 
       <RoleGuide role="developer" />
 
+      <section style={{ backgroundColor: '#0f172a', border: '1px solid #0ea5e9', padding: '16px', borderRadius: '12px' }}>
+        <h3 style={{ margin: '0 0 8px', color: '#7dd3fc', fontSize: '14px' }}>Avisos de Plataforma</h3>
+        <p style={{ margin: '0 0 10px', color: '#94a3b8', fontSize: '11px' }}>Los avisos informan a sus destinatarios y nunca bloquean sus operaciones.</p>
+        <form onSubmit={savePlatformNotice} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '8px' }}>
+          <input value={noticeTitle} onChange={event => setNoticeTitle(event.target.value)} placeholder="Título del aviso" aria-label="Título del aviso" required style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '8px', borderRadius: '6px', fontSize: '11px' }} />
+          <select value={noticeLevel} onChange={event => setNoticeLevel(event.target.value)} aria-label="Nivel del aviso" style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '8px', borderRadius: '6px', fontSize: '11px' }}>
+            <option value="info">Informativo</option><option value="warning">Advertencia</option><option value="urgent">Urgente</option>
+          </select>
+          <select value={noticeScope} onChange={event => setNoticeScope(event.target.value)} aria-label="Destinatarios del aviso" style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '8px', borderRadius: '6px', fontSize: '11px' }}>
+            <option value="all">Todos</option><option value="tenant">Sede específica</option><option value="user">Usuario específico</option>
+          </select>
+          {noticeScope === 'tenant' && <select value={noticeTenantId} onChange={event => setNoticeTenantId(event.target.value)} aria-label="Sede destinataria" required style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '8px', borderRadius: '6px', fontSize: '11px' }}>
+            <option value="">Selecciona una sede</option>{tenantsDeBarberia.map(tenant => <option key={tenant.id} value={tenant.id}>{tenant.nombreBarberia}</option>)}
+          </select>}
+          {noticeScope === 'user' && <select value={noticeUserId} onChange={event => setNoticeUserId(event.target.value)} aria-label="Usuario destinatario" required style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '8px', borderRadius: '6px', fontSize: '11px' }}>
+            <option value="">Selecciona un usuario</option>
+            {[...barberos, ...perfilesIndependientes].filter(account => account.authUserId).map(account => <option key={account.authUserId} value={account.authUserId}>{account.nombre || account.nombreBarberia} · {account.username}</option>)}
+          </select>}
+          <textarea value={noticeMessage} onChange={event => setNoticeMessage(event.target.value)} placeholder="Mensaje del aviso" aria-label="Mensaje del aviso" required rows={2} style={{ gridColumn: '1 / -1', backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '8px', borderRadius: '6px', fontSize: '11px', resize: 'vertical' }} />
+          <button type="submit" disabled={!supabaseConfigured || platformNoticeSaving} style={{ gridColumn: '1 / -1', backgroundColor: '#0284c7', color: '#fff', border: 0, borderRadius: '6px', padding: '8px', fontWeight: 'bold', cursor: platformNoticeSaving ? 'wait' : 'pointer' }}>{platformNoticeSaving ? 'Guardando…' : 'Crear y activar aviso'}</button>
+        </form>
+        {platformNoticesError && <p role="alert" style={{ color: '#fca5a5', fontSize: '11px' }}>{platformNoticesError}</p>}
+        <div style={{ display: 'grid', gap: '6px', marginTop: '10px' }}>
+          {platformNotices.map(notice => (
+            <div key={notice.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', backgroundColor: '#020617', border: '1px solid #334155', borderRadius: '6px', padding: '8px' }}>
+              <span style={{ color: '#cbd5e1', fontSize: '11px' }}>{notice.title} · {notice.level} · {notice.target_scope} · {notice.is_active ? 'Activo' : 'Inactivo'}</span>
+              <button type="button" disabled={platformNoticeSaving} onClick={() => togglePlatformNotice(notice)} style={{ backgroundColor: notice.is_active ? '#78350f' : '#065f46', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 8px', cursor: 'pointer' }}>{notice.is_active ? 'Desactivar' : 'Activar'}</button>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section style={{ backgroundColor: '#0f172a', border: '1px solid #f59e0b', padding: '16px', borderRadius: '12px' }}>
+        <h3 style={{ margin: '0 0 8px', color: '#fbbf24', fontSize: '14px' }}>Novedades de barberos</h3>
+        {barberNewsError && <p role="alert" style={{ color: '#fca5a5', fontSize: '11px' }}>{barberNewsError}</p>}
+        {!barberNews.length && !barberNewsError && <p style={{ color: '#94a3b8', fontSize: '11px' }}>No hay altas o bajas registradas.</p>}
+        <div style={{ display: 'grid', gap: '6px' }}>
+          {barberNews.map(event => {
+            const details = typeof event.details_before_after === 'string'
+              ? (() => { try { return JSON.parse(event.details_before_after); } catch { return {}; } })()
+              : (event.details_before_after || {});
+            const after = details.after || {};
+            const targetName = details.target_name || after.display_name || after.name || details.extra?.target_name || details.target_id || 'Barbero';
+            const tenantName = tenants.find(tenant => tenant.id === event.tenant_id)?.nombreBarberia || 'Sede no identificada';
+            const isSeen = seenBarberNewsIds.includes(event.id);
+            const isDeletion = event.action_type.includes('deleted') || Boolean(after.disabled_at);
+            return (
+              <div key={event.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', backgroundColor: '#020617', border: '1px solid #334155', borderRadius: '6px', padding: '8px' }}>
+                <span style={{ color: isSeen ? '#94a3b8' : '#fde68a', fontSize: '11px' }}>
+                  {isDeletion ? 'Baja' : 'Alta'}: {targetName} · {tenantName} · {event.created_at ? new Intl.DateTimeFormat('es-CO', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(event.created_at)) : ''}
+                </span>
+                {!isSeen && <button type="button" onClick={() => markBarberNewsSeen(event.id)} style={{ flexShrink: 0, backgroundColor: '#334155', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 8px', cursor: 'pointer', fontSize: '10px' }}>Marcar vista</button>}
+                {isSeen && <span style={{ color: '#94a3b8', fontSize: '10px' }}>Vista</span>}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
       <div style={{ backgroundColor: '#0f172a', border: '1px solid #059669', padding: '16px', borderRadius: '12px' }}>
         <h3 style={{ margin: '0 0 8px 0', color: '#34d399', fontSize: '14px', display: 'flex', alignItems: 'center', gap: '6px' }}>
           <MessageCircle style={{ width: '16px', height: '16px' }} /> Identidad de la plataforma y WhatsApp de soporte
@@ -5145,6 +5662,7 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
                   <p style={{ fontSize: '10px', color: '#fbbf24', margin: '2px 0 0 0' }}>
                     Usuario: <strong>{b.username}</strong> · La contraseña no se muestra.
                   </p>
+                  {b.outOfHoursPaused && <p style={{ margin: '4px 0 0', color: '#fbbf24', fontSize: '10px' }}>Pausa exclusiva de horario activa.</p>}
                 </div>
                 {supabaseConfigured && b.authUserId && <button type="button" onClick={() => { setCuentaRestableciendoId(b.authUserId); setNuevaClaveCuenta(''); }} style={{ backgroundColor: '#3b82f6', color: '#fff', border: 'none', padding: '4px 8px', borderRadius: '4px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>Restablecer clave</button>}
                 {supabaseConfigured && b.authUserId && <button type="button" onClick={() => handleCambiarAccesoCuenta(b.authUserId, b.accessDisabled ? 'activate' : 'revoke')} style={{ backgroundColor: b.accessDisabled ? '#065f46' : '#7f1d1d', color: '#fff', border: 'none', padding: '4px 8px', borderRadius: '4px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>{b.accessDisabled ? 'Habilitar acceso' : 'Anular acceso'}</button>}
@@ -5152,6 +5670,7 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
                   {barberoEditandoClave === b.id ? 'Cancelar' : 'Modificar Clave'}
                 </button>}
               </div>
+              {b.outOfHoursPaused && <button type="button" onClick={() => handleEmergencyOutOfHoursRevert(b)} style={{ backgroundColor: '#991b1b', color: '#fff', border: '1px solid #f87171', padding: '6px 8px', borderRadius: '5px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>Reversión extrema: quitar pausa de horario</button>}
 
               {supabaseConfigured && cuentaRestableciendoId === b.authUserId && (
                 <form onSubmit={(e) => handleRestablecerClaveCuenta(e, b.authUserId)} style={{ display: 'flex', gap: '6px', marginTop: '4px' }}>
