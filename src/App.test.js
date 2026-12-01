@@ -265,7 +265,7 @@ test('el vencimiento de barbero bloquea su acceso aunque la sede siga activa', (
   expect(screen.queryByText('Panel Barbero - Elkin Ramírez')).not.toBeInTheDocument();
 });
 
-test('el consolidado del barbero incluye citas confirmadas o completadas de hoy', () => {
+test('el consolidado del barbero incluye solo citas completadas de hoy', () => {
   const hoy = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
   const ayer = new Date(Date.now() - new Date().getTimezoneOffset() * 60000 - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
   localStorage.setItem('gol_cut_last_reset', String(Date.now()));
@@ -279,8 +279,9 @@ test('el consolidado del barbero incluye citas confirmadas o completadas de hoy'
   render(<App />);
   iniciarSesion('elkin', 'barbero123');
 
-  const consolidado = screen.getByText(/Consolidado Ganancias:/);
-  expect(consolidado.textContent).toContain((52000).toLocaleString());
+  const consolidado = screen.getByLabelText('Ingresos propios del día y mes');
+  expect(consolidado.textContent).toContain((42000).toLocaleString());
+  expect(consolidado.textContent).not.toContain((52000).toLocaleString());
   expect(consolidado.textContent).not.toContain((132000).toLocaleString());
   expect(consolidado.textContent).not.toContain((67000).toLocaleString());
 });
@@ -294,11 +295,11 @@ test('confirmar una cita de hoy actualiza el consolidado y conserva el estado', 
 
   render(<App />);
   iniciarSesion('elkin', 'barbero123');
-  expect(screen.getByText(/Consolidado Ganancias:/).textContent).toContain((32000).toLocaleString());
+  expect(screen.getByLabelText('Ingresos propios del día y mes').textContent).not.toContain((32000).toLocaleString());
   fireEvent.click(screen.getByRole('button', { name: 'Atendido' }));
 
   await waitFor(() => {
-    expect(screen.getByText(/Consolidado Ganancias:/).textContent).toContain((32000).toLocaleString());
+    expect(screen.getByLabelText('Ingresos propios del día y mes').textContent).toContain((32000).toLocaleString());
     expect(JSON.parse(localStorage.getItem('gol_cut_citas_mes'))[0].estado).toBe('completada');
   });
 });
@@ -312,7 +313,7 @@ test('el cobro presencial del barbero se suma al consolidado diario', async () =
   fireEvent.click(screen.getByRole('button', { name: 'Registrar Cobro' }));
 
   await waitFor(() => {
-    expect(screen.getByText(/Consolidado Ganancias:/).textContent).toContain((25000).toLocaleString());
+    expect(screen.getByLabelText('Ingresos propios del día y mes').textContent).toContain((25000).toLocaleString());
     expect(JSON.parse(localStorage.getItem('gol_cut_citas_mes'))[0]).toEqual(expect.objectContaining({
       estado: 'completada',
       fecha: expect.any(String),
@@ -321,12 +322,12 @@ test('el cobro presencial del barbero se suma al consolidado diario', async () =
   });
 });
 
-test('el consolidado independiente suma citas confirmadas como atendidas y cobros walk-in de hoy', async () => {
+test('el consolidado independiente suma citas completadas y cobros walk-in de hoy', async () => {
   const hoy = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
   const ayer = new Date(Date.now() - new Date().getTimezoneOffset() * 60000 - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
   localStorage.setItem('gol_cut_last_reset', String(Date.now()));
   localStorage.setItem('gol_cut_citas_mes', JSON.stringify([
-    { id: 'indep-hoy', bookingEntityId: 'indep_tenant', fecha: hoy, precio: 31000, estado: 'confirmada' },
+    { id: 'indep-hoy', bookingEntityId: 'indep_tenant', fecha: hoy, precio: 31000, estado: 'completada' },
     { id: 'indep-ayer', bookingEntityId: 'indep_tenant', fecha: ayer, precio: 90000, estado: 'completada' }
   ]));
 
