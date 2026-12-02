@@ -1109,6 +1109,9 @@ export default function App() {
     const profilesByUserId = new Map((staffProfiles || []).map(item => [item.id, item]));
     const mapTenant = (tenant) => {
       const adminProfile = (staffProfiles || []).find(item => item.role === 'admin' && item.tenant_id === tenant.id);
+      const adminLocalProfile = adminProfile?.id
+        ? readProfileOverrides()[adminProfile.id] || {}
+        : {};
       const tenantEntitySettings = (entityRows || []).find(item => item.tenant_id === tenant.id && item.entity_type === 'barber');
       const lastActiveAt = adminProfile?.id === profile.id
         ? activityResult.lastActiveAt
@@ -1137,6 +1140,11 @@ export default function App() {
         globalTimer: { ...TURNOS_DISPONIBLES },
         bookingBlackouts: tenant.booking_blackouts || [],
         logo: tenant.app_settings?.logo || '',
+        barberSupplies: adminProfile?.barber_supplies
+          ?? adminLocalProfile.barber_supplies
+          ?? tenant.barber_supplies
+          ?? tenant.barberSupplies
+          ?? [],
         authUserId: adminProfile?.id,
         accessDisabled: Boolean(adminProfile?.disabled_at),
         showPlanInfo: adminProfile?.show_plan_info ?? tenantEntitySettings?.show_plan_info ?? false,
