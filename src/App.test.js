@@ -106,6 +106,30 @@ test('guarda y recupera cambios del catálogo al volver a iniciar sesión', () =
   expect(screen.getByText('Corte Persistente')).toBeInTheDocument();
 });
 
+test('el administrador puede activar su perfil de barbero y sumar un servicio a su producción', async () => {
+  render(<App />);
+  iniciarSesion('admin', 'admin123');
+
+  fireEvent.click(screen.getByRole('checkbox', {
+    name: 'También atiendo clientes (aparecer como barbero)'
+  }));
+  fireEvent.click(screen.getByRole('button', { name: 'Mis Motiladas' }));
+
+  fireEvent.change(screen.getByLabelText('Servicio realizado por el administrador'), {
+    target: { value: 'Corte del administrador' }
+  });
+  fireEvent.change(screen.getByLabelText('Precio del servicio del administrador'), {
+    target: { value: '50000' }
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Registrar atención' }));
+
+  await waitFor(() => {
+    expect(screen.getByRole('button', { name: 'Registrar atención' })).toBeEnabled();
+  });
+  expect(screen.getByText(/Corte del administrador ·/)).toBeInTheDocument();
+  expect(screen.getByRole('main').textContent).toContain('Hoy: 1 atenciones · $50.000');
+});
+
 test('el desarrollador puede abrir la sede específica seleccionada para repararla', () => {
   localStorage.setItem('gol_cut_tenants', JSON.stringify([
     {
@@ -353,7 +377,12 @@ test('los perfiles con administrador e independiente pueden cargar y conservar s
   });
   unmount();
 
-  render(<App />);
+  const sedeReload = render(<App />);
+  iniciarSesion('admin', 'admin123');
+  expect(screen.getByAltText('Logo de Gol Cut Barber - Sede Principal')).toBeInTheDocument();
+  sedeReload.unmount();
+
+  const perfilRender = render(<App />);
   iniciarSesion('independiente', 'solo2026');
   const logoIndependiente = screen.getByLabelText('Cargar logo de Barbería Independiente (Solista)');
   fireEvent.change(logoIndependiente, { target: { files: [archivoLogo] } });
@@ -361,6 +390,11 @@ test('los perfiles con administrador e independiente pueden cargar y conservar s
     const perfiles = JSON.parse(localStorage.getItem('gol_cut_perfiles_independientes'));
     expect(perfiles[0].logo).toMatch(/^data:image\/png;base64,/);
   });
+  perfilRender.unmount();
+
+  render(<App />);
+  iniciarSesion('independiente', 'solo2026');
+  expect(screen.getByAltText('Logo de Barbería Independiente (Solista)')).toBeInTheDocument();
 });
 
 test('el desarrollador puede revisar, reemplazar y quitar logos de sedes y perfiles independientes', async () => {

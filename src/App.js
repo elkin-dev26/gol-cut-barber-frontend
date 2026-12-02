@@ -5,9 +5,23 @@ import {
 } from 'lucide-react';
 import { supabase, supabaseConfigured } from './supabaseClient';
 import DeveloperGlobalAccounts from './components/DeveloperGlobalAccounts';
+import SubscriptionRenewalPanel from './components/SubscriptionRenewalPanel';
 import SubscriptionPlanSelector, { defaultSubscriptionPlan } from './components/SubscriptionPlanSelector';
 import RealtimeAppointmentAlerts from './components/RealtimeAppointmentAlerts';
 import RoleGuide from './components/RoleGuide';
+import {
+  assignOrTransferDeveloperOwnership,
+  assertPlatformBillingAllowed,
+  checkDeveloperHeartbeat,
+  createActivationCode,
+  evaluateAutoSubscriptionLock,
+  isDeveloperAccount,
+  loadActivationCodeFinancials,
+  loadDeveloperConfig,
+  redeemActivationCode,
+  updateDeveloperConfigFields,
+  updateManualAccountLock
+} from './platformDeveloperLogic';
 
 const localAuthAllowed = !supabaseConfigured && process.env.NODE_ENV !== 'production';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -32,6 +46,37 @@ const saveProfileOverride = (profileId, patch) => {
   }));
 };
 
+const resolveSupabaseProfileId = async (profile) => {
+  const knownProfileId = profile?.authUserId
+    || profile?.user_id
+    || profile?.userId
+    || profile?.profile_id
+    || profile?.profileId;
+  if (knownProfileId) return knownProfileId;
+
+  const entityId = profile?.entityId || profile?.entity_id || profile?.id;
+  const username = profile?.profileUsername || profile?.username || profile?.user_name;
+  const email = profile?.email || profile?.authEmail;
+  const lookups = [];
+  if (profile?.id) lookups.push({ id: profile.id });
+  if (entityId && username) lookups.push({ entity_id: entityId, username });
+  if (entityId && email) lookups.push({ entity_id: entityId, email });
+  if (entityId && !username && !email) lookups.push({ entity_id: entityId });
+  if (!entityId && username) lookups.push({ username });
+  if (!entityId && email) lookups.push({ email });
+
+  for (const filters of lookups) {
+    let query = supabase.from('user_profiles').select('id').limit(1);
+    Object.entries(filters).forEach(([column, value]) => {
+      query = query.eq(column, value);
+    });
+    const { data, error } = await query.maybeSingle();
+    if (error && !['42703', 'PGRST204'].includes(error.code)) throw error;
+    if (!error && data?.id) return data.id;
+  }
+  return null;
+};
+
 const readSelfManagementTimer = (profileId) => {
   const saved = readProfileOverrides()[profileId]?.barber_self_management;
   return {
@@ -50,6 +95,58 @@ const isPaidAppointment = (appointment) => (
 );
 const appointmentDate = (appointment) => appointment?.appointment_date || appointment?.fecha || '';
 const appointmentRevenue = (appointment) => Number(appointment?.price ?? appointment?.precio) || 0;
+const appointmentStatus = (appointment) => appointment?.status || appointment?.estado || '';
+const appointmentCustomerName = (appointment) => String(appointment?.customer_name || appointment?.cliente || '').trim();
+const isQuickCharge = (appointment) => {
+  const chargeType = appointment?.chargeType || appointment?.tipoCobro || appointment?.charge_type || '';
+  const customerName = appointmentCustomerName(appointment).toLocaleLowerCase('es');
+  const time = String(appointment?.appointment_time || appointment?.hora || '');
+  return ['quick', 'walk_in', 'sin_cita'].includes(chargeType)
+    || /^cliente presencial(?: \(efectivo\))?$/.test(customerName)
+    || /^cliente \(pago por transferencia\)$/.test(customerName)
+    || time === 'Atención Inmediata (QR)';
+};
+const isNoShowAppointment = (appointment) => (
+  /no asist|inasisten|no se present/i.test(String(appointment?.cancellation_reason || appointment?.motivoCancelacion || ''))
+);
+const summarizeRecentClientHistory = (appointments, customerName) => {
+  const normalizedName = String(customerName || '').trim().toLocaleLowerCase('es');
+  if (!normalizedName || isQuickCharge({ cliente: customerName })) return null;
+  const recent = appointments
+    .filter(appointment => appointmentCustomerName(appointment).toLocaleLowerCase('es') === normalizedName)
+    .sort((left, right) => (
+      `${appointmentDate(right)} ${right.appointment_time || right.hora || ''}`
+        .localeCompare(`${appointmentDate(left)} ${left.appointment_time || left.hora || ''}`)
+    ))
+    .slice(0, 5);
+  if (!recent.length) return null;
+  return {
+    completed: recent.filter(appointment => isPaidAppointment(appointment)).length,
+    cancelled: recent.filter(appointment => ['cancelled', 'cancelada'].includes(appointmentStatus(appointment))).length
+  };
+};
+const summarizeAppointmentSales = (appointments) => {
+  const completed = appointments.filter(isPaidAppointment);
+  const cancelled = appointments.filter(appointment => ['cancelled', 'cancelada'].includes(appointmentStatus(appointment)));
+  return {
+    scheduledIncome: completed.filter(appointment => !isQuickCharge(appointment)).reduce((sum, appointment) => sum + appointmentRevenue(appointment), 0),
+    quickIncome: completed.filter(isQuickCharge).reduce((sum, appointment) => sum + appointmentRevenue(appointment), 0),
+    totalProduced: completed.reduce((sum, appointment) => sum + appointmentRevenue(appointment), 0),
+    cancellations: cancelled.filter(appointment => !isNoShowAppointment(appointment)).length,
+    noShows: cancelled.filter(isNoShowAppointment).length
+  };
+};
+const readLocalShopLedger = (tenantId) => {
+  try {
+    const saved = JSON.parse(localStorage.getItem('gol_cut_shop_cash_ledger_v1') || '{}');
+    const entries = saved && typeof saved === 'object' && !Array.isArray(saved)
+      ? saved[tenantId]
+      : null;
+    return { entries: Array.isArray(entries) ? entries : [], error: '' };
+  } catch (error) {
+    return { entries: [], error: `No se pudo leer la caja local del establecimiento: ${error.message}` };
+  }
+};
 const sumPaidAppointments = (appointments, matchesDate) => appointments
   .filter(appointment => isPaidAppointment(appointment) && matchesDate(appointmentDate(appointment)))
   .reduce((total, appointment) => total + appointmentRevenue(appointment), 0);
@@ -173,6 +270,7 @@ const cuentaBloqueada = (cuenta, now = Date.now()) => (
   Boolean(cuenta.bloqueadoDesarrollador)
   || Boolean(cuenta.accessDisabled)
   || cicloDePagoVencido(cuenta, now)
+  || Boolean(cuenta.autoSubscriptionLocked)
 );
 const barberoAccesoAnulado = (barbero) => Boolean(
   barbero?.pausado
@@ -184,7 +282,7 @@ const barberoBloqueado = (barbero, now = Date.now()) => (
   barberoAccesoAnulado(barbero) || cicloDePagoVencido(barbero, now)
 );
 const barberoAccesoBloqueado = (barbero, now = Date.now()) => (
-  barberoBloqueado(barbero, now)
+  barberoBloqueado(barbero, now) || Boolean(barbero?.autoSubscriptionLocked)
 );
 const inactivoPorDias = (account, now = Date.now(), days = 30) => {
   const lastActiveAt = account?.lastActiveAt || account?.last_active_at || account?.createdAt;
@@ -198,7 +296,6 @@ const fueraDelHorarioHabitual = (date = new Date()) => {
   const minutes = date.getHours() * 60 + date.getMinutes();
   return minutes < 8 * 60 || minutes >= 20 * 60;
 };
-const valorServicioCita = (cita) => Number(cita.precio ?? cita.price) || 0;
 const leerLogo = (file) => new Promise((resolve, reject) => {
   if (!file || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
     reject(new Error('Selecciona una imagen PNG, JPG o WebP.'));
@@ -219,6 +316,8 @@ export default function App() {
   const [activeRole, setActiveRole] = useState('cliente');
   const [isLoginOpen, setIsLoginOpen] = useState(false);
   const [usuarioAutenticado, setUsuarioAutenticado] = useState(null);
+  const [platformDeveloperConfig, setPlatformDeveloperConfig] = useState(null);
+  const [developerConfigError, setDeveloperConfigError] = useState('');
   const [appActivityError, setAppActivityError] = useState('');
   const [currentTime, setCurrentTime] = useState(Date.now());
   const [tenantVistaDesarrolladorId, setTenantVistaDesarrolladorId] = useState(null);
@@ -505,6 +604,28 @@ export default function App() {
   }, [citas]);
 
   useEffect(() => {
+    if (!platformDeveloperConfig) return;
+    setTenants(current => current.map(account => {
+      const autoSubscriptionLocked = evaluateAutoSubscriptionLock(account, platformDeveloperConfig, currentTime);
+      return account.autoSubscriptionLocked === autoSubscriptionLocked
+        ? account
+        : { ...account, autoSubscriptionLocked };
+    }));
+    setBarberos(current => current.map(account => {
+      const autoSubscriptionLocked = evaluateAutoSubscriptionLock(account, platformDeveloperConfig, currentTime);
+      return account.autoSubscriptionLocked === autoSubscriptionLocked
+        ? account
+        : { ...account, autoSubscriptionLocked };
+    }));
+    setPerfilesIndependientes(current => current.map(account => {
+      const autoSubscriptionLocked = evaluateAutoSubscriptionLock(account, platformDeveloperConfig, currentTime);
+      return account.autoSubscriptionLocked === autoSubscriptionLocked
+        ? account
+        : { ...account, autoSubscriptionLocked };
+    }));
+  }, [currentTime, platformDeveloperConfig]);
+
+  useEffect(() => {
     const timer = window.setInterval(() => setCurrentTime(Date.now()), 30000);
     return () => window.clearInterval(timer);
   }, []);
@@ -608,30 +729,58 @@ export default function App() {
     || perfilesIndependientes.find(pi => pi.id === perfilVistaDesarrolladorId)
     || perfilesIndependientes[0];
   const isDeveloperView = usuarioAutenticado?.role === 'superadmin';
-  const sedeBarberoAutenticado = tenants.find(t => t.id === usuarioAutenticado?.barberoObj?.sedeId) || tenantPrincipal;
+  const barberoSesionActual = usuarioAutenticado?.barberoObj
+    ? barberos.find(barber => barber.id === usuarioAutenticado.barberoObj.id) || usuarioAutenticado.barberoObj
+    : null;
+  const perfilIndependienteSesionActual = usuarioAutenticado?.perfilIndepObj
+    ? perfilesIndependientes.find(profile => profile.id === usuarioAutenticado.perfilIndepObj.id) || usuarioAutenticado.perfilIndepObj
+    : null;
+  const sedeBarberoAutenticado = tenants.find(t => t.id === barberoSesionActual?.sedeId) || tenantPrincipal;
   const cuentaSesion = usuarioAutenticado?.tenantObj
     ? tenants.find(t => t.id === usuarioAutenticado.tenantObj.id)
     : usuarioAutenticado?.perfilIndepObj
-      ? perfilesIndependientes.find(pi => pi.id === usuarioAutenticado.perfilIndepObj.id)
-      : usuarioAutenticado?.barberoObj
-        ? tenants.find(t => t.id === usuarioAutenticado.barberoObj.sedeId)
+      ? perfilIndependienteSesionActual
+      : barberoSesionActual
+        ? tenants.find(t => t.id === barberoSesionActual.sedeId)
         : null;
+  const cuentaSesionParaAcceso = barberoSesionActual && cuentaSesion
+    ? { ...cuentaSesion, accessDisabled: false }
+    : cuentaSesion;
+  const renewalTarget = perfilIndependienteSesionActual
+    ? { targetId: perfilIndependienteSesionActual.id, targetKind: 'booking_entity' }
+    : barberoSesionActual
+      ? cuentaBloqueada({ ...sedeBarberoAutenticado, accessDisabled: false }, currentTime)
+        ? { targetId: sedeBarberoAutenticado?.id, targetKind: 'tenant' }
+        : { targetId: barberoSesionActual.id, targetKind: 'booking_entity' }
+      : usuarioAutenticado?.tenantObj
+        ? { targetId: usuarioAutenticado.tenantObj.id, targetKind: 'tenant' }
+        : null;
+  const renewalAccount = renewalTarget?.targetKind === 'tenant'
+    ? tenants.find(tenant => tenant.id === renewalTarget.targetId)
+    : [...perfilesIndependientes, ...barberos].find(account => account.id === renewalTarget?.targetId);
+  const renewalSubscriptionExpiresAt = renewalAccount?.subscription_expires_at || null;
+  const cuentaSesionBloqueadaManualmente = Boolean(
+    usuarioAutenticado?.manualAccessBlocked
+    || usuarioAutenticado?.cuentaSuspendidaManualmente
+    || barberoSesionActual?.accessBlocked
+    || barberoSesionActual?.accessDisabled
+    || perfilIndependienteSesionActual?.accessBlocked
+    || perfilIndependienteSesionActual?.accessDisabled
+    || (usuarioAutenticado?.tenantObj && cuentaSesion?.accessDisabled)
+    || cuentaSesion?.bloqueadoDesarrollador
+  );
   const cuentaSesionBloqueada = Boolean(usuarioAutenticado && usuarioAutenticado.role !== 'superadmin' && (
     usuarioAutenticado.cuentaSuspendida
-    || (usuarioAutenticado.barberoObj && (
-      barberoAccesoBloqueado(usuarioAutenticado.barberoObj, currentTime)
-    ))
-    || (usuarioAutenticado.perfilIndepObj && (
-      barberoAccesoBloqueado(usuarioAutenticado.perfilIndepObj, currentTime)
-    ))
-    || (cuentaSesion && cuentaBloqueada(cuentaSesion, currentTime))
+    || (barberoSesionActual && barberoAccesoBloqueado(barberoSesionActual, currentTime))
+    || (perfilIndependienteSesionActual && barberoAccesoBloqueado(perfilIndependienteSesionActual, currentTime))
+    || (cuentaSesionParaAcceso && cuentaBloqueada(cuentaSesionParaAcceso, currentTime))
   ));
   const suscripcionSesionVencida = Boolean(
-    (usuarioAutenticado?.barberoObj && cicloDePagoVencido(usuarioAutenticado.barberoObj))
-    || (usuarioAutenticado?.perfilIndepObj && cicloDePagoVencido(usuarioAutenticado.perfilIndepObj))
+    (barberoSesionActual && cicloDePagoVencido(barberoSesionActual))
+    || (perfilIndependienteSesionActual && cicloDePagoVencido(perfilIndependienteSesionActual))
     || (cuentaSesion && cicloDePagoVencido(cuentaSesion))
   );
-  const independentWarningUntil = usuarioAutenticado?.barberoObj?.independentWarningUntil || null;
+  const independentWarningUntil = barberoSesionActual?.independentWarningUntil || null;
   const independentWarningExpired = usuarioAutenticado?.role === 'barber'
     && Boolean(independentWarningUntil)
     && new Date(independentWarningUntil).getTime() <= currentTime;
@@ -685,22 +834,35 @@ export default function App() {
   }, []);
 
   const persistUserProfileFields = useCallback(async (profile, fields) => {
+    let profileId = profile?.authUserId
+      || profile?.user_id
+      || profile?.userId
+      || profile?.profile_id
+      || profile?.profileId;
+    let remoteError = null;
+    if (supabaseConfigured && !profileId) {
+      try {
+        profileId = await resolveSupabaseProfileId(profile);
+      } catch (error) {
+        remoteError = error;
+      }
+    }
+
     let localError = null;
     try {
-      saveProfileOverride(profile?.authUserId || profile?.id, fields);
+      saveProfileOverride(profileId || profile?.id, fields);
     } catch (error) {
       localError = error;
     }
 
-    let remoteError = null;
     if (supabaseConfigured) {
-      if (!profile?.authUserId) {
-        remoteError = new Error('No se encontró el identificador de Supabase del perfil.');
-      } else {
+      if (!profileId && !remoteError) {
+        remoteError = new Error('No se encontró el perfil de Supabase por id, entidad, usuario o correo.');
+      } else if (profileId && !remoteError) {
         const { data, error } = await supabase
           .from('user_profiles')
           .update(fields)
-          .eq('id', profile.authUserId)
+          .eq('id', profileId)
           .select('id')
           .maybeSingle();
         if (error) remoteError = error;
@@ -724,8 +886,21 @@ export default function App() {
       ...mapped,
       [clientFields[key] || key]: value
     }), {});
+    if (profileId) mappedFields.authUserId = profileId;
+    const profileIds = new Set([
+      profileId,
+      profile?.authUserId,
+      profile?.user_id,
+      profile?.userId,
+      profile?.profile_id,
+      profile?.profileId
+    ].filter(Boolean));
     const matchesProfile = account => (
-      account.authUserId === profile?.authUserId
+      profileIds.has(account.authUserId)
+      || profileIds.has(account.user_id)
+      || profileIds.has(account.userId)
+      || profileIds.has(account.profile_id)
+      || profileIds.has(account.profileId)
       || account.id === profile?.id
     );
     setBarberos(current => current.map(account => matchesProfile(account) ? { ...account, ...mappedFields } : account));
@@ -747,6 +922,48 @@ export default function App() {
       warning: supabaseConfigured ? '' : 'Guardado solo en este navegador.'
     };
   }, []);
+
+  const redeemAccountSubscription = useCallback(async (code, target) => {
+    if (!supabaseConfigured || !supabase) throw new Error('El canje de PIN requiere una conexión configurada con Supabase.');
+    if (!platformDeveloperConfig) throw new Error('No se pudo verificar el modo seguro; el canje quedó bloqueado.');
+    const result = await redeemActivationCode(supabase, {
+      code,
+      targetId: target.targetId,
+      targetKind: target.targetKind,
+      actor: {
+        id: usuarioAutenticado?.id,
+        display_name: usuarioAutenticado?.nombre,
+        username: usuarioAutenticado?.username,
+        role: usuarioAutenticado?.perfilRole || usuarioAutenticado?.role
+      },
+      developerConfig: platformDeveloperConfig
+    });
+    const accountPatch = {
+      subscription_expires_at: result.subscriptionExpiresAt,
+      autoSubscriptionLocked: evaluateAutoSubscriptionLock(
+        result.account,
+        platformDeveloperConfig,
+        Date.now()
+      )
+    };
+    const updateAccount = (account) => account?.id === target.targetId
+      ? { ...account, ...accountPatch }
+      : account;
+
+    if (target.targetKind === 'tenant') {
+      setTenants(current => current.map(updateAccount));
+    } else {
+      setBarberos(current => current.map(updateAccount));
+      setPerfilesIndependientes(current => current.map(updateAccount));
+    }
+    setUsuarioAutenticado(current => current && ({
+      ...current,
+      tenantObj: target.targetKind === 'tenant' ? updateAccount(current.tenantObj) : current.tenantObj,
+      barberoObj: target.targetKind === 'booking_entity' ? updateAccount(current.barberoObj) : current.barberoObj,
+      perfilIndepObj: target.targetKind === 'booking_entity' ? updateAccount(current.perfilIndepObj) : current.perfilIndepObj
+    }));
+    return result;
+  }, [platformDeveloperConfig, usuarioAutenticado]);
 
   const crearCitaDesdePanel = useCallback(async (appointment, entityId) => {
     if (supabaseConfigured) {
@@ -823,6 +1040,9 @@ export default function App() {
         perfilRole: userObj.role,
         role: 'cuenta_bloqueada',
         cuentaSuspendida: true,
+        manualAccessBlocked: Boolean(
+          userObj.manualAccessBlocked || cuenta.accessDisabled || cuenta.bloqueadoDesarrollador
+        ),
         cuentaNombre: nombreCuenta
       });
       return;
@@ -838,13 +1058,31 @@ export default function App() {
       .maybeSingle();
     if (profileError) throw profileError;
     if (!profile) throw new Error('Tu cuenta no tiene un perfil de acceso configurado. Contacta al desarrollador.');
-    if (profile.disabled_at) throw new Error('Esta cuenta fue desactivada por el desarrollador.');
+    if (profile.disabled_at) throw new Error('Esta cuenta tiene un bloqueo manual del desarrollador. La suscripción y los registros se conservan; contacta al desarrollador para desbloquearla.');
+    let developerConfig = null;
+    let isDeveloper = isDeveloperAccount(profile, session.user.email, null);
+    try {
+      developerConfig = await loadDeveloperConfig(supabase);
+      if (developerConfig) {
+        const heartbeat = await checkDeveloperHeartbeat(
+          supabase,
+          developerConfig,
+          profile,
+          session.user.email
+        );
+        developerConfig = heartbeat.config;
+        isDeveloper = heartbeat.isDeveloper;
+      }
+      setDeveloperConfigError('');
+    } catch (error) {
+      setDeveloperConfigError(`No se pudo verificar el control del desarrollador: ${error.message}`);
+    }
+    setPlatformDeveloperConfig(developerConfig);
     const activityResult = await requestStaffApi('/api/staff/credentials', {
       method: 'PATCH',
       body: JSON.stringify({ action: 'activity' })
     });
 
-    const isDeveloper = profile.role === 'developer';
     const tenantQuery = isDeveloper
       ? supabase.from('tenants').select('*').order('created_at')
       : supabase.from('tenants').select('*').eq('id', profile.tenant_id).maybeSingle();
@@ -883,6 +1121,9 @@ export default function App() {
         estadoLicencia: tenant.license_status === 'active' ? 'Activa' : 'Pausada',
         bloqueadoDesarrollador: tenant.developer_blocked,
         expiresAt: tenant.expires_at,
+        subscription_expires_at: tenant.subscription_expires_at,
+        auto_expiration_exempt: tenant.auto_expiration_exempt,
+        autoSubscriptionLocked: evaluateAutoSubscriptionLock(tenant, developerConfig),
         isIndefinite: Boolean(tenant.is_indefinite),
         diasRestantes: diasSuscripcionRestantes({
           expiresAt: tenant.expires_at,
@@ -914,14 +1155,18 @@ export default function App() {
       return {
         id: entity.id,
         entityId: entity.id,
+        profile_id: staff?.id,
+        profileUsername: staff?.username,
         username: staff?.username || staff?.display_name || entity.name,
         nombre: entity.name,
         propietario: staff?.display_name || entity.name,
         nombreBarberia: entity.name,
         especialidad: 'Barbero Profesional',
         estado: 'Activo',
+        active: entity.active,
         pausado: !entity.active,
         accessBlocked: entity.access_blocked,
+        esBarberoAdministrador: staff?.role === 'admin',
         outOfHoursPaused: Boolean(staff?.out_of_hours_paused ?? entity.out_of_hours_paused),
         independentWarningUntil: staff?.independent_warning_until ?? localProfile.independent_warning_until ?? null,
         showChairRent: Boolean(staff?.show_chair_rent ?? localProfile.show_chair_rent ?? false),
@@ -938,9 +1183,12 @@ export default function App() {
         membershipPlanName: staff?.saas_plan_name || entity.saas_plan_name || '',
         estadoLicencia: entityTenant?.license_status === 'active' ? 'Activa' : 'Pausada',
         bloqueadoDesarrollador: Boolean(entityTenant?.developer_blocked),
-        authUserId: entity.user_id,
+        authUserId: entity.user_id || staff?.id,
         accessDisabled: Boolean(staff?.disabled_at),
         expiresAt: entity.expires_at,
+        subscription_expires_at: entity.subscription_expires_at,
+        auto_expiration_exempt: entity.auto_expiration_exempt,
+        autoSubscriptionLocked: evaluateAutoSubscriptionLock(entity, developerConfig),
         isIndefinite: Boolean(entity.is_indefinite),
         lastActiveAt: entity.last_active_at
           || (staff?.id === profile.id ? activityResult.lastActiveAt : staff?.last_active_at)
@@ -949,12 +1197,13 @@ export default function App() {
           || null,
         createdAt: staff?.created_at || entity.created_at,
         passwordChangedAt: staff?.password_changed_at || entity.password_changed_at || staff?.created_at || null,
-        email: staff?.id === profile.id ? session.user.email || '' : '',
+        email: staff?.id === profile.id ? session.user.email || '' : staff?.email || '',
         isLocked: entity.access_blocked
           || cicloDePagoVencido({
             expiresAt: entity.expires_at,
             isIndefinite: entity.is_indefinite
-          }),
+          })
+          || evaluateAutoSubscriptionLock(entity, developerConfig),
         billingCycleDays: Number(entity.billing_cycle_days) || 30,
         billingCycleStartedAt: entity.billing_cycle_started_at,
         claveAcceso: '',
@@ -1000,18 +1249,23 @@ export default function App() {
       motivoCancelacion: appointment.cancellation_reason || null
     })));
 
-    if (profile.role === 'developer') {
+    if (isDeveloper) {
       exitoLogin({
         id: profile.id,
         username: profile.username || session.user.email,
         nombre: profile.display_name,
-        role: 'superadmin'
+        role: 'superadmin',
+        email: session.user.email || '',
+        isCoDeveloper: profile.is_co_developer === true
       });
       return;
     }
 
     const tenant = mappedTenants.find(item => item.id === profile.tenant_id);
-    if (tenant && cuentaBloqueada(tenant)) {
+    if (tenant && cuentaBloqueada({
+      ...tenant,
+      accessDisabled: profile.role === 'admin' ? tenant.accessDisabled : false
+    })) {
       const localRole = profile.role === 'barber' ? 'barbero' : profile.role === 'independent' ? 'barbero_independiente' : 'admin';
       iniciarSesionDeCuenta({
         id: profile.id,
@@ -1033,6 +1287,7 @@ export default function App() {
         username: profile.username || session.user.email,
         nombre: profile.display_name,
         role: localRole,
+        manualAccessBlocked: Boolean(entity.accessBlocked || entity.accessDisabled),
         ...entityUser
       }, { estadoLicencia: 'Pausada', diasRestantes: 0 }, tenant?.nombreBarberia || 'la barbería');
       return;
@@ -1265,9 +1520,14 @@ export default function App() {
         </div>
       </header>
 
-      {(platformSettingsError || tenantSettingsError || (!supabaseConfigured && process.env.NODE_ENV === 'production' && 'Configura Supabase antes de habilitar los inicios de sesión en producción.')) && (
+      {(platformSettingsError || developerConfigError || tenantSettingsError || (!supabaseConfigured && process.env.NODE_ENV === 'production' && 'Configura Supabase antes de habilitar los inicios de sesión en producción.')) && (
         <div role="alert" style={{ backgroundColor: '#7f1d1d', color: '#fecaca', padding: '8px 16px', fontSize: '12px', textAlign: 'center' }}>
-          {platformSettingsError || tenantSettingsError || 'Configura Supabase antes de habilitar los inicios de sesión en producción.'}
+          {platformSettingsError || developerConfigError || tenantSettingsError || 'Configura Supabase antes de habilitar los inicios de sesión en producción.'}
+        </div>
+      )}
+      {platformDeveloperConfig?.dev_safe_mode_triggered === true && (
+        <div role="alert" style={{ backgroundColor: '#78350f', color: '#fde68a', padding: '8px 16px', fontSize: '12px', textAlign: 'center' }}>
+          Modo seguro del desarrollador activo: se suspenden nuevos canjes y cobros de plataforma. Los datos existentes se conservan.
         </div>
       )}
 
@@ -1285,7 +1545,18 @@ export default function App() {
 
       <main style={{ maxWidth: '1280px', width: '100%', margin: '0 auto', padding: '16px', flex: 1, boxSizing: 'border-box' }}>
         {cuentaSesionBloqueada ? (
-          <VistaCuentaBloqueada usuario={usuarioAutenticado} suscripcionVencida={suscripcionSesionVencida} devConfig={devConfig} onCerrarSesion={handleCerrarSesion} />
+          <VistaCuentaBloqueada
+            usuario={usuarioAutenticado}
+            suscripcionVencida={suscripcionSesionVencida}
+            manualAccessBlocked={cuentaSesionBloqueadaManualmente}
+            devConfig={devConfig}
+            developerConfig={platformDeveloperConfig}
+            renewalTarget={renewalTarget}
+            subscriptionExpiresAt={renewalSubscriptionExpiresAt}
+            currentTime={currentTime}
+            onRedeemSubscription={redeemAccountSubscription}
+            onCerrarSesion={handleCerrarSesion}
+          />
         ) : independentWarningExpired ? (
           <section role="alert" style={{ maxWidth: '560px', margin: '40px auto', padding: '24px', textAlign: 'center', backgroundColor: '#0f172a', border: '1px solid #ef4444', borderRadius: '14px' }}>
             <AlertTriangle style={{ width: '42px', height: '42px', color: '#f87171', margin: '0 auto 12px' }} />
@@ -1316,7 +1587,7 @@ export default function App() {
 
         {activeRole === 'barbero' && (
           <VistaBarbero
-            barberoActual={usuarioAutenticado?.barberoObj || barberos[0]} 
+            barberoActual={barberoSesionActual || barberos[0]}
             citas={citas} 
             onCrearCita={crearCitaDesdePanel}
             onActualizarCita={actualizarCitaPersistida}
@@ -1324,9 +1595,12 @@ export default function App() {
             servicios={servicios} 
             onCerrarSesion={handleCerrarSesion} 
             devConfig={devConfig}
-            licenciaVencida={cuentaBloqueada(sedeBarberoAutenticado)}
+            platformDeveloperConfig={platformDeveloperConfig}
+            onRedeemSubscription={redeemAccountSubscription}
+            renewalTarget={renewalTarget}
+            licenciaVencida={cuentaBloqueada({ ...sedeBarberoAutenticado, accessDisabled: false })}
             uiMode={sedeBarberoAutenticado?.uiMode || 'full'}
-            outOfHoursPaused={Boolean(usuarioAutenticado?.barberoObj?.outOfHoursPaused)}
+            outOfHoursPaused={Boolean(barberoSesionActual?.outOfHoursPaused)}
             independentWarningUntil={independentWarningUntil}
             currentTime={currentTime}
             onSaveProfileFields={persistUserProfileFields}
@@ -1350,6 +1624,9 @@ export default function App() {
             onEliminarCita={eliminarCitaPersistida}
             onCerrarSesion={handleCerrarSesion}
             devConfig={devConfig}
+            platformDeveloperConfig={platformDeveloperConfig}
+            onRedeemSubscription={redeemAccountSubscription}
+            currentTime={currentTime}
             activeRole={activeRole}
             isDeveloperView={isDeveloperView}
             uiMode={perfilIndependienteActual?.uiMode || 'full'}
@@ -1366,6 +1643,7 @@ export default function App() {
             citas={citas} 
             onActualizarCita={actualizarCitaPersistida}
             onEliminarCita={eliminarCitaPersistida}
+            onCrearCita={crearCitaDesdePanel}
             currentTime={currentTime}
             barberos={barberos} 
             setBarberos={setBarberos} 
@@ -1374,6 +1652,8 @@ export default function App() {
             servicios={servicios}
             setServicios={setServicios}
             devConfig={devConfig}
+            platformDeveloperConfig={platformDeveloperConfig}
+            onRedeemSubscription={redeemAccountSubscription}
             licenciaVencida={usuarioAutenticado?.role === 'superadmin' ? false : cuentaBloqueada(tenantActualParaAdmin)}
             showPlanInfo={Boolean(tenantActualParaAdmin?.showPlanInfo)}
             uiMode={tenantActualParaAdmin?.uiMode || 'full'}
@@ -1413,6 +1693,9 @@ export default function App() {
 
         {activeRole === 'superadmin' && (
           <VistaSuperAdmin 
+            usuarioAutenticado={usuarioAutenticado}
+            platformDeveloperConfig={platformDeveloperConfig}
+            setPlatformDeveloperConfig={setPlatformDeveloperConfig}
             currentTime={currentTime}
             citas={citas}
             setCitas={setCitas}
@@ -1584,7 +1867,7 @@ function LogoUploader({ nombre, logo, onChange }) {
   );
 }
 
-function VistaCuentaBloqueada({ usuario, suscripcionVencida, devConfig, onCerrarSesion }) {
+function VistaCuentaBloqueada({ usuario, suscripcionVencida, manualAccessBlocked, devConfig, developerConfig, renewalTarget, subscriptionExpiresAt, currentTime, onRedeemSubscription, onCerrarSesion }) {
   const numeroSoporte = devConfig?.whatsappSoporte || '573001234567';
   const mensaje = `Hola, necesito ayuda para activar la cuenta de ${usuario?.cuentaNombre || 'mi barbería'}.`;
   const urlWhatsapp = `https://wa.me/${numeroSoporte}?text=${encodeURIComponent(mensaje)}`;
@@ -1597,13 +1880,28 @@ function VistaCuentaBloqueada({ usuario, suscripcionVencida, devConfig, onCerrar
   return (
     <div style={{ backgroundColor: '#0f172a', border: '1px solid #f43f5e', borderRadius: '16px', padding: '24px', textAlign: 'center', maxWidth: '520px', margin: '40px auto' }}>
       <AlertTriangle style={{ width: '48px', height: '48px', color: '#f43f5e', margin: '0 auto 12px auto' }} />
-      <h2 style={{ color: '#f43f5e', margin: '0 0 8px 0', fontSize: '20px' }}>{suscripcionVencida ? 'Suscripción vencida' : 'Cuenta temporalmente bloqueada'}</h2>
+      <h2 style={{ color: '#f43f5e', margin: '0 0 8px 0', fontSize: '20px' }}>
+        {manualAccessBlocked ? 'Cuenta bloqueada manualmente' : suscripcionVencida ? 'Suscripción vencida' : 'Cuenta temporalmente bloqueada'}
+      </h2>
       <p style={{ color: '#cbd5e1', fontSize: '13px', margin: '0 0 16px 0', lineHeight: '1.5' }}>
-        {suscripcionVencida
+        {manualAccessBlocked
+          ? 'El desarrollador bloqueó manualmente el acceso a esta cuenta. La fecha de suscripción y los registros se conservan; el desarrollador puede desbloquearla sin renovarla.'
+          : suscripcionVencida
           ? `La suscripción de ${usuario?.cuentaNombre || 'esta cuenta'} venció. El desarrollador debe asignar o renovar el plan.`
           : `${usuario?.cuentaNombre || 'Esta cuenta'} no puede usar las funciones de la plataforma. Contacta al desarrollador para solicitar la activación.`}
       </p>
-      {guideRole && <RoleGuide role={guideRole} />}
+      {renewalTarget && (
+        <SubscriptionRenewalPanel
+          targetId={renewalTarget.targetId}
+          targetKind={renewalTarget.targetKind}
+          developerConfig={developerConfig}
+          onRedeem={onRedeemSubscription}
+          subscriptionExpiresAt={subscriptionExpiresAt}
+          currentTime={currentTime}
+          visible={guideRole === 'admin' || guideRole === 'independent'}
+        />
+      )}
+      {guideRole && guideRole !== 'barber' && <RoleGuide role={guideRole} />}
       <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', flexWrap: 'wrap' }}>
         <a href={urlWhatsapp} target="_blank" rel="noopener noreferrer" style={{ backgroundColor: '#059669', color: '#fff', textDecoration: 'none', padding: '10px 16px', borderRadius: '8px', fontSize: '12px', fontWeight: 'bold', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
           <MessageCircle style={{ width: '16px', height: '16px' }} /> Solicitar activación por WhatsApp
@@ -1941,6 +2239,7 @@ function VistaCliente({ barberos, tenants, perfilesIndependientes, servicios, ci
       return;
     }
 
+    nueva.bookingEntityId = barberosFiltrados.find(item => item.nombre === barbero)?.id;
     setCitas(actuales => [nueva, ...actuales]);
     setCitaCreada(nueva);
     setNombre('');
@@ -2223,7 +2522,7 @@ function VistaCliente({ barberos, tenants, perfilesIndependientes, servicios, ci
   );
 }
 
-function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onEliminarCita, servicios, onCerrarSesion, devConfig, licenciaVencida, outOfHoursPaused = false, independentWarningUntil, currentTime = Date.now(), onSaveProfileFields, incentivos, activeRole, tenantPrincipal, tenants, isDeveloperView, onAppointmentReceived }) {
+function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onEliminarCita, servicios, onCerrarSesion, devConfig, platformDeveloperConfig, onRedeemSubscription, renewalTarget, licenciaVencida, outOfHoursPaused = false, independentWarningUntil, currentTime = Date.now(), onSaveProfileFields, incentivos, activeRole, tenantPrincipal, tenants, isDeveloperView, uiMode = 'full', onAppointmentReceived }) {
   const [servicioRapido, setServicioRapido] = useState(servicios[0]?.nombre || '');
   const [precioRapido, setPrecioRapido] = useState(servicios[0]?.precio || 25000);
   const [metodoPagoSeleccionado, setMetodoPagoSeleccionado] = useState('efectivo');
@@ -2361,6 +2660,17 @@ function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onE
             <MessageCircle style={{ width: '16px', height: '16px' }} /> Contactar al Desarrollador
           </a>
         )}
+        {renewalTarget && (
+          <SubscriptionRenewalPanel
+            targetId={renewalTarget.targetId}
+            targetKind={renewalTarget.targetKind}
+            developerConfig={platformDeveloperConfig}
+            onRedeem={onRedeemSubscription}
+            subscriptionExpiresAt={barberoActual?.subscription_expires_at}
+            currentTime={currentTime}
+            visible={activeRole === 'admin' || activeRole === 'barbero_independiente'}
+          />
+        )}
       </div>
     );
   }
@@ -2440,6 +2750,7 @@ function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onE
     const nueva = {
       id: 'c' + Date.now(),
       cliente: metodoPagoSeleccionado === 'transferencia' ? 'Cliente (Pago por Transferencia)' : 'Cliente Presencial (Efectivo)',
+      tipoCobro: 'sin_cita',
       barbero: barberoActual?.nombre || 'Barbero',
       servicio: servicioRapido,
       fecha: fechaLocalIso(),
@@ -2517,6 +2828,17 @@ function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onE
         </div>
       </div>
 
+      {!isDeveloperView && renewalTarget && (
+        <SubscriptionRenewalPanel
+          targetId={renewalTarget.targetId}
+          targetKind={renewalTarget.targetKind}
+          developerConfig={platformDeveloperConfig}
+          onRedeem={onRedeemSubscription}
+          subscriptionExpiresAt={barberoActual?.subscription_expires_at}
+          currentTime={currentTime}
+          visible={activeRole === 'admin' || activeRole === 'barbero_independiente'}
+        />
+      )}
       {independentWarningRemaining !== null && independentWarningRemaining > 0 && (
         <section role="status" style={{ backgroundColor: '#451a03', border: '1px solid #f59e0b', borderRadius: '9px', padding: '10px 12px', color: '#fde68a', fontSize: '11px' }}>
           Aviso de transición independiente: quedan <strong>{formatRemainingTime(independentWarningRemaining)}</strong> para regularizarlo.
@@ -2530,7 +2852,6 @@ function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onE
         </section>
       )}
 
-      <RoleGuide role="barber" />
       {selfManagementTimer.enabled && !selfManagementTimer.hidden && !selfManagementTimer.blocked && (
         selfManagementExpired ? (
           <section role="status" style={{ backgroundColor: '#0f172a', border: '1px solid #f59e0b', borderRadius: '10px', padding: '14px' }}>
@@ -2541,7 +2862,7 @@ function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onE
         ) : !selfManagementData.introSeen ? (
           <section style={{ backgroundColor: '#0f172a', border: '1px solid #3b82f6', borderRadius: '10px', padding: '14px' }}>
             <h3 style={{ margin: '0 0 6px', color: '#93c5fd', fontSize: '13px' }}>Tu espacio de autogestión</h3>
-            <p style={{ margin: '0 0 10px', color: '#cbd5e1', fontSize: '11px' }}>Este espacio sirve para llevar el control de lo que gastas y de lo que te queda limpio al día. No modifica el bloqueo operativo ni el cobro de silla de tu administrador.</p>
+            <p style={{ margin: '0 0 10px', color: '#cbd5e1', fontSize: '11px' }}>Este espacio sirve para llevar el control de lo que gastas y de lo que te queda limpio al día. Tus compras quedan en tu perfil individual, separadas de la caja de la barbería; no modifica el bloqueo operativo ni el cobro de silla.</p>
             <button type="button" onClick={() => saveSelfManagementData({ introSeen: true })} style={{ backgroundColor: '#2563eb', color: '#fff', border: 0, borderRadius: '5px', padding: '7px 10px', fontWeight: 'bold', cursor: 'pointer' }}>Entendido, continuar</button>
           </section>
         ) : (
@@ -2552,6 +2873,7 @@ function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onE
                 {selfManagementTimer.paused ? 'Temporizador pausado' : `Prueba: ${formatRemainingTime(selfManagementRemaining)}`}
               </span>
             </div>
+            <p style={{ margin: 0, color: '#94a3b8', fontSize: '10px' }}>Tus compras se guardan en tu perfil individual y no afectan la caja de la barbería.</p>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '8px' }}>
               <label style={{ color: '#cbd5e1', fontSize: '11px' }}>¿Pagas silla o puesto?
                 <select value={selfManagementData.paysChair || ''} onChange={event => saveSelfManagementData({ paysChair: event.target.value })} style={{ display: 'block', width: '100%', marginTop: '4px', backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '7px', borderRadius: '5px' }}>
@@ -2665,6 +2987,10 @@ function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onE
                 <span>{c.fecha} - {c.hora}</span>
                 <span style={{ color: '#34d399', fontWeight: 'bold' }}>${(c.precio || 0).toLocaleString()}</span>
               </div>
+              {uiMode !== 'basic' && (() => {
+                const history = summarizeRecentClientHistory(citasBarbero, c.cliente);
+                return history && <p style={{ margin: '6px 0 0', color: '#94a3b8', fontSize: '9px' }}>Últimas citas del cliente: {history.completed} completadas · {history.cancelled} anuladas.</p>;
+              })()}
 
               <div style={{ display: 'flex', gap: '6px', marginTop: '8px' }}>
                 {c.estado !== 'completada' && c.estado !== 'cancelada' && (
@@ -2727,7 +3053,7 @@ function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onE
   );
 }
 
-function VistaBarberoIndependiente({ perfilIndependiente, setPerfilesIndependientes, perfilesIndependientes, citas, onCrearCita, onActualizarCita, onEliminarCita, onCerrarSesion, devConfig, activeRole, isDeveloperView, uiMode = 'full', showPlanInfo = false, onSaveProfileFields, onAppointmentReceived }) {
+function VistaBarberoIndependiente({ perfilIndependiente, setPerfilesIndependientes, perfilesIndependientes, citas, onCrearCita, onActualizarCita, onEliminarCita, onCerrarSesion, devConfig, platformDeveloperConfig, onRedeemSubscription, currentTime = Date.now(), activeRole, isDeveloperView, uiMode = 'full', showPlanInfo = false, onSaveProfileFields, onAppointmentReceived }) {
   const [servicioNombre, setServicioNombre] = useState('');
   const [servicioPrecio, setServicioPrecio] = useState('');
   const [servicioDuracion, setServicioDuracion] = useState('30 min');
@@ -2956,6 +3282,7 @@ function VistaBarberoIndependiente({ perfilIndependiente, setPerfilesIndependien
     const nueva = {
       id: 'c' + Date.now(),
       cliente: metodoPago === 'transferencia' ? 'Cliente (Pago por Transferencia)' : 'Cliente Presencial (Efectivo)',
+      tipoCobro: 'sin_cita',
       barbero: `${perfilIndependiente.propietario} (${perfilIndependiente.nombreBarberia})`,
       servicio: servicioSeleccionado,
       fecha: fechaLocalIso(),
@@ -3033,6 +3360,16 @@ function VistaBarberoIndependiente({ perfilIndependiente, setPerfilesIndependien
           expiresAt={perfilIndependiente.expiresAt}
           maxBarbers={perfilIndependiente.maxBarbers}
           supportUrl={activeRole !== 'evaluador' && activeRole !== 'sucursal_demo' ? urlWhatsappIndep : ''}
+        />
+      )}
+      {!isDeveloperView && (
+        <SubscriptionRenewalPanel
+          targetId={perfilIndependiente.id}
+          targetKind="booking_entity"
+          developerConfig={platformDeveloperConfig}
+          onRedeem={onRedeemSubscription}
+          subscriptionExpiresAt={perfilIndependiente?.subscription_expires_at}
+          currentTime={currentTime}
         />
       )}
       {uiMode !== 'basic' && supabaseConfigured && !isDeveloperView && (
@@ -3198,6 +3535,10 @@ function VistaBarberoIndependiente({ perfilIndependiente, setPerfilesIndependien
                   <span>{c.fecha} - {c.hora}</span>
                   <span style={{ color: '#34d399', fontWeight: 'bold' }}>${(c.precio || 0).toLocaleString()}</span>
                 </div>
+                {uiMode !== 'basic' && (() => {
+                  const history = summarizeRecentClientHistory(misCitasIndependiente, c.cliente);
+                  return history && <p style={{ margin: '6px 0 0', color: '#94a3b8', fontSize: '9px' }}>Últimas citas del cliente: {history.completed} completadas · {history.cancelled} anuladas.</p>;
+                })()}
 
                 <div style={{ display: 'flex', gap: '6px', marginTop: '8px' }}>
                   {c.estado !== 'completada' && c.estado !== 'cancelada' && (
@@ -3295,16 +3636,38 @@ function VistaBarberoIndependiente({ perfilIndependiente, setPerfilesIndependien
   );
 }
 
-function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, onEliminarCita, currentTime, barberos, setBarberos, productos, setProductos, servicios, setServicios, devConfig, licenciaVencida, incentivos, setIncentivos, credencialesAdmin, setCredencialesAdmin, tenantPrincipal, setTenants, tenants, agendaPausadaSede, bookingBlackouts, setBookingBlackouts, chairFeeConfig, setChairFeeConfig, logo, onLogoChange, showPlanInfo = false, uiMode = 'full', membershipPlanName = '', membershipPriceCop = 0, membershipMaxBarbers = 4, membershipExpiresAt }) {
+function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onCrearCita, onActualizarCita, onEliminarCita, currentTime, barberos, setBarberos, productos, setProductos, servicios, setServicios, devConfig, platformDeveloperConfig, onRedeemSubscription, licenciaVencida, incentivos, setIncentivos, credencialesAdmin, setCredencialesAdmin, tenantPrincipal, setTenants, tenants, agendaPausadaSede, bookingBlackouts, setBookingBlackouts, chairFeeConfig, setChairFeeConfig, logo, onLogoChange, showPlanInfo = false, uiMode = 'full', membershipPlanName = '', membershipPriceCop = 0, membershipMaxBarbers = 4, membershipExpiresAt }) {
   const [tab, setTab] = useState('resumen');
   const isDeveloperView = usuario?.role === 'superadmin';
   const isBasicMode = uiMode === 'basic';
   const [outsideHoursEvents, setOutsideHoursEvents] = useState([]);
+  const [outsideHoursExpanded, setOutsideHoursExpanded] = useState(false);
   const [outsideHoursError, setOutsideHoursError] = useState('');
   const [outsideHoursSavingId, setOutsideHoursSavingId] = useState('');
   const [newBarberPlan, setNewBarberPlan] = useState(defaultSubscriptionPlan);
   const tenantActivo = tenantActualParaAdmin || tenantPrincipal;
+  const adminBarber = barberos.find(barber => (
+    barber.esBarberoAdministrador && barber.sedeId === tenantActivo?.id
+  ));
+  const adminAsBarberEnabled = Boolean(adminBarber && adminBarber.active !== false && !adminBarber.pausado);
+  const [adminBarberSaving, setAdminBarberSaving] = useState(false);
+  const [adminBarberError, setAdminBarberError] = useState('');
+  const [adminServiceName, setAdminServiceName] = useState(servicios[0]?.nombre || '');
+  const [adminServicePrice, setAdminServicePrice] = useState(Number(servicios[0]?.precio) || 0);
+  const [adminPaymentMethod, setAdminPaymentMethod] = useState('efectivo');
+  const [adminServiceSaving, setAdminServiceSaving] = useState(false);
   const maxBarbersForTenant = Number(tenantActivo?.maxBarbers) || 4;
+  const [cashLedger, setCashLedger] = useState(() => {
+    const tenantId = tenantActivo?.id || '';
+    const loaded = readLocalShopLedger(tenantId);
+    return { tenantId, entries: loaded.entries };
+  });
+  const [cashLedgerError, setCashLedgerError] = useState(() => (
+    readLocalShopLedger(tenantActivo?.id || '').error
+  ));
+  const [cashEntryType, setCashEntryType] = useState('expense');
+  const [cashEntryDescription, setCashEntryDescription] = useState('');
+  const [cashEntryAmount, setCashEntryAmount] = useState('');
   const contarBarberosActivos = (exceptBarberId) => barberos.filter(barber => (
     barber.sedeId === tenantActivo?.id
     && barber.id !== exceptBarberId
@@ -3312,6 +3675,32 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
     && !barber.accessDisabled
     && !barber.accessBlocked
   )).length;
+
+  useEffect(() => {
+    const tenantId = tenantActivo?.id || '';
+    if (cashLedger.tenantId === tenantId) return;
+    const loaded = readLocalShopLedger(tenantId);
+    setCashLedger({ tenantId, entries: loaded.entries });
+    setCashLedgerError(loaded.error);
+  }, [tenantActivo?.id, cashLedger.tenantId]);
+
+  useEffect(() => {
+    const tenantId = tenantActivo?.id || '';
+    if (!tenantId || cashLedger.tenantId !== tenantId) return;
+    try {
+      const saved = JSON.parse(localStorage.getItem('gol_cut_shop_cash_ledger_v1') || '{}');
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+        throw new Error('El formato guardado no es válido.');
+      }
+      localStorage.setItem('gol_cut_shop_cash_ledger_v1', JSON.stringify({
+        ...saved,
+        [tenantId]: cashLedger.entries
+      }));
+      setCashLedgerError('');
+    } catch (error) {
+      setCashLedgerError(`No se pudo guardar la caja local: ${error.message}`);
+    }
+  }, [cashLedger, tenantActivo?.id]);
   const rechazarPorCupo = async (targetId, targetName) => {
     const message = `Tu membresía actual incluye hasta ${maxBarbersForTenant} barberos. Contacta al desarrollador para ampliar tu plan.`;
     alert(message);
@@ -3333,8 +3722,10 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
   };
 
   useEffect(() => {
-    if (isBasicMode && !['resumen', 'barberos', 'servicios'].includes(tab)) setTab('resumen');
-  }, [isBasicMode, tab]);
+    const allowedBasicTabs = ['resumen', 'barberos', 'servicios'];
+    if (adminAsBarberEnabled) allowedBasicTabs.push('mis_motiladas');
+    if (isBasicMode && !allowedBasicTabs.includes(tab)) setTab('resumen');
+  }, [adminAsBarberEnabled, isBasicMode, tab]);
 
   useEffect(() => {
     if (!supabaseConfigured || !tenantActivo?.id) return undefined;
@@ -3457,6 +3848,14 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
         <a href={urlWhatsapp} target="_blank" rel="noopener noreferrer" style={{ backgroundColor: '#059669', color: '#fff', textDecoration: 'none', padding: '12px 20px', borderRadius: '8px', fontSize: '13px', fontWeight: 'bold', display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
           <MessageCircle style={{ width: '18px', height: '18px' }} /> Renovar por WhatsApp
         </a>
+        <SubscriptionRenewalPanel
+          targetId={tenantActivo?.id}
+          targetKind="tenant"
+          developerConfig={platformDeveloperConfig}
+          onRedeem={onRedeemSubscription}
+          subscriptionExpiresAt={tenantActivo?.subscription_expires_at}
+          currentTime={currentTime}
+        />
       </div>
     );
   }
@@ -3565,6 +3964,65 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
     }
   };
 
+  const handleToggleAdminAsBarber = async (enabled) => {
+    if (!tenantActivo?.id || adminBarberSaving) return;
+    setAdminBarberSaving(true);
+    setAdminBarberError('');
+    try {
+      let entity = null;
+      if (supabaseConfigured) {
+        const result = await requestStaffApi('/api/tenants/update', {
+          method: 'PATCH',
+          body: JSON.stringify({ id: tenantActivo.id, adminAsBarber: enabled })
+        });
+        entity = result.adminBarber;
+        if (enabled && !entity?.id) {
+          throw new Error('No se pudo crear el perfil de barbero del administrador.');
+        }
+      }
+
+      const currentAdminBarber = barberos.find(barber => (
+        barber.esBarberoAdministrador && barber.sedeId === tenantActivo.id
+      ));
+      const entityId = entity?.id || currentAdminBarber?.id || `admin-${tenantActivo.id}`;
+      const updatedAdminBarber = {
+        ...currentAdminBarber,
+        id: entityId,
+        entityId,
+        profile_id: usuario?.id,
+        profileUsername: usuario?.username || usuario?.nombre,
+        username: usuario?.username || usuario?.nombre || 'Administrador',
+        nombre: entity?.name || currentAdminBarber?.nombre || usuario?.nombre || 'Administrador',
+        propietario: entity?.name || currentAdminBarber?.propietario || usuario?.nombre || 'Administrador',
+        nombreBarberia: entity?.name || currentAdminBarber?.nombreBarberia || usuario?.nombre || 'Administrador',
+        especialidad: 'Administrador · Barbero',
+        estado: 'Activo',
+        active: entity?.active ?? enabled,
+        pausado: !(entity?.active ?? enabled),
+        accessBlocked: Boolean(entity?.access_blocked),
+        accessDisabled: false,
+        authUserId: entity?.user_id || usuario?.id,
+        sedeId: tenantActivo.id,
+        billingCycleDays: Number(entity?.billing_cycle_days) || 30,
+        billingCycleStartedAt: entity?.billing_cycle_started_at || new Date().toISOString(),
+        esBarberoAdministrador: true,
+        isLocked: Boolean(entity?.access_blocked)
+      };
+      setBarberos(current => {
+        const existing = current.find(barber => (
+          barber.esBarberoAdministrador && barber.sedeId === tenantActivo.id
+        ));
+        return existing
+          ? current.map(barber => barber.id === existing.id ? updatedAdminBarber : barber)
+          : [...current, updatedAdminBarber];
+      });
+    } catch (error) {
+      setAdminBarberError(error.message || 'No se pudo actualizar la disponibilidad del administrador como barbero.');
+    } finally {
+      setAdminBarberSaving(false);
+    }
+  };
+
   const handleEliminarBarberoDefinitivo = async (barberId, nombreBarbero) => {
     if (window.confirm(`¿Desea desactivar la cuenta de ${nombreBarbero}? Se conservará el historial de sus citas.`)) {
       if (supabaseConfigured) {
@@ -3596,6 +4054,47 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
   const handleEliminarCitaAdmin = (id) => {
     if (window.confirm('¿Desea anular o eliminar definitivamente esta cita de la sede?')) {
       onEliminarCita(id).catch(error => alert(error.message || 'No se pudo eliminar la cita.'));
+    }
+  };
+
+  const handleRegisterAdminService = async (event) => {
+    event.preventDefault();
+    const price = Number(adminServicePrice);
+    if (!adminAsBarberEnabled || !adminBarber?.id || !adminServiceName.trim()
+      || !Number.isFinite(price) || price < 0
+    ) {
+      setAdminBarberError('Selecciona un servicio y un precio válido antes de registrar la atención.');
+      return;
+    }
+
+    const appointmentId = `c${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const appointment = {
+      id: appointmentId,
+      cliente: adminPaymentMethod === 'transferencia'
+        ? 'Cliente (Pago por Transferencia)'
+        : 'Cliente Presencial (Efectivo)',
+      tipoCobro: 'sin_cita',
+      barbero: adminBarber.nombre,
+      servicio: adminServiceName.trim(),
+      fecha: fechaLocalIso(new Date(currentTime)),
+      hora: new Date(currentTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      precio: price,
+      estado: 'confirmada',
+      metodoPago: adminPaymentMethod,
+      establecimientoId: tenantActivo.id,
+      registradoEnApp: true,
+      motivoCancelacion: null
+    };
+
+    setAdminServiceSaving(true);
+    setAdminBarberError('');
+    try {
+      await onCrearCita(appointment, adminBarber.id);
+      await onActualizarCita(appointmentId, { estado: 'completada', registradoEnApp: true });
+    } catch (error) {
+      setAdminBarberError(error.message || 'No se pudo registrar el servicio del administrador.');
+    } finally {
+      setAdminServiceSaving(false);
     }
   };
 
@@ -3819,10 +4318,94 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
     }
   };
 
-  const ingresosTotalesDia = citas.filter(c => c.estado === 'completada').reduce((sum, c) => sum + (c.precio || 0), 0);
+  const barberosDeEstaSede = barberos.filter(b => (
+    b.sedeId === tenantActivo.id || (!b.sedeId && !supabaseConfigured)
+  ));
+  const barberEntityIds = new Set(barberosDeEstaSede.map(barber => barber.id));
+  const barberNames = new Set(barberosDeEstaSede.map(barber => (barber.nombre || '').trim().toLocaleLowerCase('es')));
+  const citasDeEstaSede = citas.filter(appointment => {
+    const appointmentTenantId = appointment.establecimientoId || appointment.tenant_id;
+    if (appointmentTenantId) return appointmentTenantId === tenantActivo.id;
+    const entityId = appointment.bookingEntityId || appointment.booking_entity_id;
+    if (entityId) return barberEntityIds.has(entityId);
+    return !supabaseConfigured && barberNames.has((appointment.barbero || '').trim().toLocaleLowerCase('es'));
+  });
+  const citasAdmin = adminBarber
+    ? citasDeEstaSede.filter(appointment => {
+      const entityId = appointment.bookingEntityId || appointment.booking_entity_id;
+      if (entityId) return entityId === adminBarber.id;
+      return !supabaseConfigured
+        && (appointment.barbero || '').trim().toLocaleLowerCase('es')
+          === (adminBarber.nombre || '').trim().toLocaleLowerCase('es');
+    })
+    : [];
+  const citasAdminDelDia = citasAdmin.filter(appointment => appointmentDate(appointment) === fechaLocalIso(new Date(currentTime)));
+  const ventasAdminDelDia = summarizeAppointmentSales(citasAdminDelDia);
+  const ventasAdminDelMes = summarizeAppointmentSales(citasAdmin.filter(appointment => (
+    appointmentDate(appointment).startsWith(fechaLocalIso(new Date(currentTime)).slice(0, 7))
+  )));
+  const todayKey = fechaLocalIso(new Date(currentTime));
+  const monthKey = todayKey.slice(0, 7);
+  const citasDelDia = citasDeEstaSede.filter(appointment => appointmentDate(appointment) === todayKey);
+  const citasDelMes = citasDeEstaSede.filter(appointment => appointmentDate(appointment).startsWith(monthKey));
+  const ventasDiaSede = summarizeAppointmentSales(citasDelDia);
+  const ventasMesSede = summarizeAppointmentSales(citasDelMes);
+  const barberClosingRows = barberosDeEstaSede.map(barber => {
+    const barberAppointments = citasDeEstaSede.filter(appointment => {
+      const entityId = appointment.bookingEntityId || appointment.booking_entity_id;
+      if (entityId) return entityId === barber.id;
+      return !supabaseConfigured
+        && (appointment.barbero || '').trim().toLocaleLowerCase('es') === (barber.nombre || '').trim().toLocaleLowerCase('es');
+    });
+    return {
+      barber,
+      day: summarizeAppointmentSales(barberAppointments.filter(appointment => appointmentDate(appointment) === todayKey)),
+      month: summarizeAppointmentSales(barberAppointments.filter(appointment => appointmentDate(appointment).startsWith(monthKey)))
+    };
+  });
+  const localLedgerEntries = cashLedger.tenantId === tenantActivo?.id ? cashLedger.entries : [];
+  const sumLocalLedger = (type, period) => localLedgerEntries
+    .filter(entry => entry.type === type && (period === 'day'
+      ? entry.date === todayKey
+      : String(entry.date || '').startsWith(monthKey)))
+    .reduce((total, entry) => total + (Number(entry.amount) || 0), 0);
+  const localIncomeToday = sumLocalLedger('income', 'day');
+  const localIncomeMonth = sumLocalLedger('income', 'month');
+  const localExpenseToday = sumLocalLedger('expense', 'day');
+  const localExpenseMonth = sumLocalLedger('expense', 'month');
+  const activeChairCount = barberosDeEstaSede.filter(barber => (
+    !barber.esBarberoAdministrador
+    &&
+    barber.active !== false && !barber.accessDisabled && !barber.accessBlocked
+  )).length;
+  const barberosInactivos = barberosDeEstaSede.filter(barber => (
+    !barber.esBarberoAdministrador && inactivoPorDias(barber, currentTime)
+  ));
+  const outsideHoursActivityEvents = outsideHoursEvents.filter(event => (
+    event.action_type === 'barber_out_of_hours_activity'
+  ));
 
-  const barberosDeEstaSede = barberos.filter(b => !b.sedeId || b.sedeId === tenantActivo.id);
-  const barberosInactivos = barberosDeEstaSede.filter(barber => inactivoPorDias(barber, currentTime));
+  const handleAddLocalCashEntry = (event) => {
+    event.preventDefault();
+    const amount = Number(cashEntryAmount);
+    if (!tenantActivo?.id || !cashEntryDescription.trim() || !Number.isFinite(amount) || amount <= 0) {
+      setCashLedgerError('Ingresa una descripción y un monto mayor que cero.');
+      return;
+    }
+    const entry = {
+      id: `shop-cash-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      type: cashEntryType,
+      description: cashEntryDescription.trim(),
+      amount,
+      date: todayKey
+    };
+    setCashLedger(current => current.tenantId === tenantActivo.id
+      ? { ...current, entries: [entry, ...current.entries] }
+      : current);
+    setCashEntryDescription('');
+    setCashEntryAmount('');
+    setCashLedgerError('');
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', width: '100%', boxSizing: 'border-box' }}>
@@ -3840,6 +4423,16 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
         </div>
       </div>
 
+      {!isDeveloperView && (
+        <SubscriptionRenewalPanel
+          targetId={tenantActivo?.id}
+          targetKind="tenant"
+          developerConfig={platformDeveloperConfig}
+          onRedeem={onRedeemSubscription}
+          subscriptionExpiresAt={tenantActivo?.subscription_expires_at}
+          currentTime={currentTime}
+        />
+      )}
       {showPlanInfo && (
         <MembershipInfoCard
           planName={membershipPlanName}
@@ -3850,24 +4443,57 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
         />
       )}
 
+      <section aria-label="Atención del administrador" style={{ backgroundColor: '#0f172a', border: '1px solid rgba(245, 158, 11, 0.35)', borderRadius: '9px', padding: '10px 12px' }}>
+        <label style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#f8fafc', fontSize: '11px', fontWeight: 'bold', cursor: adminBarberSaving ? 'wait' : 'pointer' }}>
+          <input
+            type="checkbox"
+            checked={adminAsBarberEnabled}
+            disabled={adminBarberSaving}
+            onChange={event => handleToggleAdminAsBarber(event.target.checked)}
+            style={{ accentColor: '#f59e0b' }}
+          />
+          También atiendo clientes (aparecer como barbero)
+          {adminBarberSaving && <span style={{ color: '#94a3b8', fontWeight: 'normal' }}>Guardando…</span>}
+        </label>
+        <p style={{ margin: '5px 0 0 24px', color: '#94a3b8', fontSize: '10px' }}>
+          Al activarlo, el administrador aparecerá en las reservas de la sede y podrá gestionar sus citas y producción aquí.
+        </p>
+        {adminBarberError && <p role="alert" style={{ margin: '7px 0 0', color: '#fca5a5', fontSize: '10px' }}>{adminBarberError}</p>}
+      </section>
+
       {barberosInactivos.length > 0 && (
         <div role="status" style={{ backgroundColor: '#451a03', border: '1px solid #f59e0b', color: '#fde68a', borderRadius: '8px', padding: '10px', fontSize: '11px' }}>
           Sin actividad por 30 días o más: {barberosInactivos.map(barber => barber.nombre).join(', ')}.
         </div>
       )}
-      {outsideHoursEvents.length > 0 && (
-        <section aria-label="Alertas de actividad fuera de horario" style={{ backgroundColor: '#0f172a', border: '1px solid #f59e0b', borderRadius: '8px', padding: '12px' }}>
-          <h3 style={{ margin: '0 0 8px', color: '#fbbf24', fontSize: '13px' }}>Avisos de uso fuera del horario habitual</h3>
-          {outsideHoursEvents.filter(event => event.action_type === 'barber_out_of_hours_activity').slice(0, 5).map(event => {
-            const details = typeof event.details_before_after === 'string'
-              ? (() => { try { return JSON.parse(event.details_before_after); } catch { return {}; } })()
-              : (event.details_before_after || {});
-            return (
-              <p key={event.id} style={{ margin: '4px 0', color: '#fde68a', fontSize: '11px' }}>
-                {details.target_name || event.actor_name || 'Un barbero'} registró actividad {event.created_at ? `el ${new Intl.DateTimeFormat('es-CO', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(event.created_at))}` : 'fuera del horario habitual'}.
-              </p>
-            );
-          })}
+      {outsideHoursActivityEvents.length > 0 && (
+        <section aria-label="Alertas de actividad fuera de horario" style={{ backgroundColor: '#0f172a', border: '1px solid #334155', borderRadius: '8px', padding: '7px 10px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+            <h3 style={{ margin: 0, color: '#cbd5e1', fontSize: '11px', fontWeight: '600' }}>
+              Actividad fuera de horario ({outsideHoursActivityEvents.length})
+            </h3>
+            <button
+              type="button"
+              aria-expanded={outsideHoursExpanded}
+              aria-controls="outside-hours-event-list"
+              onClick={() => setOutsideHoursExpanded(expanded => !expanded)}
+              style={{ background: 'transparent', border: 0, color: '#fbbf24', padding: '3px 5px', cursor: 'pointer', fontSize: '10px' }}
+            >
+              {outsideHoursExpanded ? 'Ocultar' : 'Ver'}
+            </button>
+          </div>
+          <div id="outside-hours-event-list" hidden={!outsideHoursExpanded} style={{ marginTop: '5px' }}>
+            {outsideHoursExpanded && outsideHoursActivityEvents.map(event => {
+              const details = typeof event.details_before_after === 'string'
+                ? (() => { try { return JSON.parse(event.details_before_after); } catch { return {}; } })()
+                : (event.details_before_after || {});
+              return (
+                <p key={event.id} style={{ margin: '4px 0', color: '#94a3b8', fontSize: '10px' }}>
+                  {details.target_name || event.actor_name || 'Un barbero'} registró actividad {event.created_at ? `el ${new Intl.DateTimeFormat('es-CO', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(event.created_at))}` : 'fuera del horario habitual'}.
+                </p>
+              );
+            })}
+          </div>
         </section>
       )}
       {outsideHoursError && <p role="alert" style={{ margin: 0, backgroundColor: '#7f1d1d', color: '#fecaca', borderRadius: '6px', padding: '8px', fontSize: '11px' }}>{outsideHoursError}</p>}
@@ -3876,6 +4502,7 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
         <button type="button" onClick={() => setTab('resumen')} style={{ padding: '8px 12px', background: tab === 'resumen' ? '#f59e0b' : 'transparent', color: tab === 'resumen' ? '#020617' : '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '11px', fontWeight: 'bold', whiteSpace: 'nowrap' }}>Resumen & Ingresos</button>
         {!isBasicMode && <button type="button" onClick={() => setTab('incentivos')} style={{ padding: '8px 12px', background: tab === 'incentivos' ? '#f59e0b' : 'transparent', color: tab === 'incentivos' ? '#020617' : '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '11px', fontWeight: 'bold', whiteSpace: 'nowrap' }}>🎁 Incentivos</button>}
         <button type="button" onClick={() => setTab('barberos')} style={{ padding: '8px 12px', background: tab === 'barberos' ? '#f59e0b' : 'transparent', color: tab === 'barberos' ? '#020617' : '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '11px', fontWeight: 'bold', whiteSpace: 'nowrap' }}>Barberos & Sillas</button>
+        {adminAsBarberEnabled && <button type="button" onClick={() => setTab('mis_motiladas')} style={{ padding: '8px 12px', background: tab === 'mis_motiladas' ? '#f59e0b' : 'transparent', color: tab === 'mis_motiladas' ? '#020617' : '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '11px', fontWeight: 'bold', whiteSpace: 'nowrap' }}>Mis Motiladas</button>}
         <button type="button" onClick={() => setTab('servicios')} style={{ padding: '8px 12px', background: tab === 'servicios' ? '#f59e0b' : 'transparent', color: tab === 'servicios' ? '#020617' : '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '11px', fontWeight: 'bold', whiteSpace: 'nowrap' }}>Servicios & Precios</button>
         {!isBasicMode && <button type="button" onClick={() => setTab('productos')} style={{ padding: '8px 12px', background: tab === 'productos' ? '#f59e0b' : 'transparent', color: tab === 'productos' ? '#020617' : '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '11px', fontWeight: 'bold', whiteSpace: 'nowrap' }}>Inventario</button>}
         {!isBasicMode && <button type="button" onClick={() => setTab('config_admin')} style={{ padding: '8px 12px', background: tab === 'config_admin' ? '#f59e0b' : 'transparent', color: tab === 'config_admin' ? '#020617' : '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '11px', fontWeight: 'bold', whiteSpace: 'nowrap' }}>Ajustes & Tiempos</button>}
@@ -3884,62 +4511,106 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
 
       {tab === 'resumen' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
-            <div style={{ backgroundColor: '#0f172a', border: '1px solid #059669', padding: '14px', borderRadius: '10px' }}>
-              <span style={{ fontSize: '11px', color: '#34d399', fontWeight: 'bold' }}>💰 Total Dinero Ingresado Mes (Sede + Productos)</span>
-              <p style={{ fontSize: '24px', fontWeight: 'bold', margin: '6px 0 0 0', color: '#34d399' }}>${ingresosTotalesDia.toLocaleString()}</p>
-            </div>
-          </div>
+          {isBasicMode ? (
+            <section aria-label="Resumen básico de agenda" style={{ backgroundColor: '#0f172a', border: '1px solid #334155', padding: '12px', borderRadius: '10px' }}>
+              <strong style={{ color: '#cbd5e1', fontSize: '11px' }}>Citas de hoy: {citasDelDia.length}</strong>
+            </section>
+          ) : (
+            <>
+              <section aria-label="Resumen financiero de la sede" style={{ backgroundColor: '#0f172a', border: '1px solid #059669', padding: '14px', borderRadius: '10px' }}>
+                <h3 style={{ margin: '0 0 8px', color: '#34d399', fontSize: '13px' }}>Ingresos de citas y cobros rápidos</h3>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px', color: '#cbd5e1', fontSize: '11px' }}>
+                  <div>Hoy: citas ${(ventasDiaSede.scheduledIncome).toLocaleString('es-CO')} · rápidos ${(ventasDiaSede.quickIncome).toLocaleString('es-CO')} · producido <strong style={{ color: '#34d399' }}>${ventasDiaSede.totalProduced.toLocaleString('es-CO')}</strong></div>
+                  <div>Mes: citas ${(ventasMesSede.scheduledIncome).toLocaleString('es-CO')} · rápidos ${(ventasMesSede.quickIncome).toLocaleString('es-CO')} · producido <strong style={{ color: '#34d399' }}>${ventasMesSede.totalProduced.toLocaleString('es-CO')}</strong></div>
+                  <div>Puestos ocupados: <strong>{activeChairCount}</strong> activos de {barberosDeEstaSede.filter(barber => !barber.esBarberoAdministrador).length} perfiles vinculados.</div>
+                </div>
+              </section>
 
-          <div style={{ backgroundColor: '#0f172a', border: '1px solid rgba(245, 158, 11, 0.3)', padding: '14px', borderRadius: '10px' }}>
-            <h4 style={{ margin: '0 0 10px 0', color: '#fbbf24', fontSize: '13px' }}>📊 Liquidación Automática por Barbero</h4>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px' }}>
-              {barberosDeEstaSede.map(b => {
-                const ingresosBarbero = citas
-                  .filter(c => c.barbero.toLowerCase() === b.nombre.toLowerCase() && c.estado === 'completada')
-                  .reduce((sum, c) => sum + (c.precio || 0), 0);
-                 
-                const descuentoSilla = chairFeeConfig.tipo === 'fijo' ? chairFeeConfig.valor : (ingresosBarbero * chairFeeConfig.valor) / 100;
-                const netoLiquidar = Math.max(0, ingresosBarbero - descuentoSilla);
-                 
-                return (
-                  <div key={b.id} style={{ backgroundColor: '#020617', padding: '12px', borderRadius: '8px', border: '1px solid #334155' }}>
-                    <span style={{ fontSize: '12px', color: '#fff', fontWeight: 'bold' }}>{b.nombre}</span>
-                    <div style={{ fontSize: '11px', color: '#cbd5e1', marginTop: '4px' }}>
-                      <div>Bruto: <strong style={{ color: '#34d399' }}>${ingresosBarbero.toLocaleString()}</strong></div>
-                      <div>Silla: <strong style={{ color: '#f87171' }}>-${descuentoSilla.toLocaleString()}</strong></div>
-                    </div>
-                    <div style={{ borderTop: '1px solid #1e293b', marginTop: '6px', paddingTop: '4px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ fontSize: '10px', color: '#fbbf24' }}>Neto a liquidar:</span>
-                      <span style={{ fontSize: '14px', fontWeight: 'bold', color: '#34d399' }}>${netoLiquidar.toLocaleString()}</span>
-                    </div>
+              <section aria-label="Cierre diario y mensual por barbero" style={{ backgroundColor: '#0f172a', border: '1px solid rgba(245, 158, 11, 0.3)', padding: '14px', borderRadius: '10px' }}>
+                <h3 style={{ margin: '0 0 4px', color: '#fbbf24', fontSize: '13px' }}>Cierre y liquidación del día y del mes</h3>
+                <p style={{ margin: '0 0 10px', color: '#94a3b8', fontSize: '9px' }}>Solo se cuenta como producido un cobro completado; las anulaciones e inasistencias no suman ingresos. Los registros disponibles se limitan a esta sede.</p>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '8px' }}>
+                  {barberClosingRows.map(({ barber, day, month }) => (
+                    <article key={barber.id} style={{ backgroundColor: '#020617', border: '1px solid #334155', borderRadius: '8px', padding: '10px' }}>
+                      <strong style={{ color: '#fff', fontSize: '11px' }}>{barber.nombre}{barber.esBarberoAdministrador ? ' (Administrador)' : ''}</strong>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginTop: '7px', color: '#cbd5e1', fontSize: '9px' }}>
+                        <div>
+                          <strong style={{ color: '#fbbf24' }}>Hoy</strong>
+                          <p style={{ margin: '3px 0' }}>Con cita: ${day.scheduledIncome.toLocaleString('es-CO')}</p>
+                          <p style={{ margin: '3px 0' }}>Sin cita: ${day.quickIncome.toLocaleString('es-CO')}</p>
+                          <p style={{ margin: '3px 0' }}>Anuladas: {day.cancellations} · Inasistencias: {day.noShows}</p>
+                          <strong style={{ color: '#34d399' }}>Producido: ${day.totalProduced.toLocaleString('es-CO')}</strong>
+                        </div>
+                        <div>
+                          <strong style={{ color: '#fbbf24' }}>Mes</strong>
+                          <p style={{ margin: '3px 0' }}>Con cita: ${month.scheduledIncome.toLocaleString('es-CO')}</p>
+                          <p style={{ margin: '3px 0' }}>Sin cita: ${month.quickIncome.toLocaleString('es-CO')}</p>
+                          <p style={{ margin: '3px 0' }}>Anuladas: {month.cancellations} · Inasistencias: {month.noShows}</p>
+                          <strong style={{ color: '#34d399' }}>Producido: ${month.totalProduced.toLocaleString('es-CO')}</strong>
+                        </div>
+                      </div>
+                    </article>
+                  ))}
+                  {!barberClosingRows.length && <p style={{ color: '#94a3b8', fontSize: '10px' }}>No hay perfiles de barbero vinculados a esta sede.</p>}
+                </div>
+              </section>
+
+              <section aria-label="Ingresos y egresos del local" style={{ backgroundColor: '#0f172a', border: '1px solid #3b82f6', padding: '14px', borderRadius: '10px' }}>
+                <h3 style={{ margin: '0 0 4px', color: '#93c5fd', fontSize: '13px' }}>Caja del local: otros ingresos y egresos</h3>
+                <p style={{ margin: '0 0 10px', color: '#94a3b8', fontSize: '9px' }}>Los cobros de servicios se calculan desde las citas completadas. Estos movimientos adicionales se guardan solo en este navegador y separados por sede.</p>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '8px', marginBottom: '10px', color: '#cbd5e1', fontSize: '10px' }}>
+                  <span>Otros ingresos hoy: <strong style={{ color: '#34d399' }}>${localIncomeToday.toLocaleString('es-CO')}</strong> · mes: ${localIncomeMonth.toLocaleString('es-CO')}</span>
+                  <span>Egresos hoy: <strong style={{ color: '#fca5a5' }}>${localExpenseToday.toLocaleString('es-CO')}</strong> · mes: ${localExpenseMonth.toLocaleString('es-CO')}</span>
+                  <span>Balance local del mes (servicios + otros ingresos − egresos): <strong style={{ color: '#34d399' }}>${(ventasMesSede.totalProduced + localIncomeMonth - localExpenseMonth).toLocaleString('es-CO')}</strong></span>
+                </div>
+                <form onSubmit={handleAddLocalCashEntry} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '7px' }}>
+                  <select aria-label="Tipo de movimiento de caja local" value={cashEntryType} onChange={event => setCashEntryType(event.target.value)} style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '7px', borderRadius: '5px', fontSize: '10px' }}>
+                    <option value="income">Otro ingreso</option><option value="expense">Egreso del local</option>
+                  </select>
+                  <input aria-label="Descripción del movimiento de caja local" value={cashEntryDescription} onChange={event => setCashEntryDescription(event.target.value)} placeholder="Descripción" required style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '7px', borderRadius: '5px', fontSize: '10px' }} />
+                  <input aria-label="Monto del movimiento de caja local" type="number" min="1" value={cashEntryAmount} onChange={event => setCashEntryAmount(event.target.value)} placeholder="Monto COP" required style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '7px', borderRadius: '5px', fontSize: '10px' }} />
+                  <button type="submit" style={{ backgroundColor: '#2563eb', color: '#fff', border: 0, borderRadius: '5px', padding: '7px', fontSize: '10px', fontWeight: 'bold', cursor: 'pointer' }}>Registrar movimiento</button>
+                </form>
+                {cashLedgerError && <p role="alert" style={{ color: '#fca5a5', fontSize: '10px', margin: '8px 0 0' }}>{cashLedgerError}</p>}
+                {localLedgerEntries.length > 0 && (
+                  <div style={{ display: 'grid', gap: '5px', marginTop: '10px' }}>
+                    {localLedgerEntries.slice(0, 8).map(entry => (
+                      <div key={entry.id} style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', color: '#cbd5e1', fontSize: '9px', borderTop: '1px solid #1e293b', paddingTop: '5px' }}>
+                        <span>{entry.date} · {entry.type === 'income' ? 'Ingreso' : 'Egreso'} · {entry.description}</span>
+                        <strong style={{ color: entry.type === 'income' ? '#34d399' : '#fca5a5' }}>${Number(entry.amount).toLocaleString('es-CO')}</strong>
+                      </div>
+                    ))}
                   </div>
-                );
-              })}
-            </div>
-          </div>
+                )}
+              </section>
+            </>
+          )}
 
           <div style={{ backgroundColor: '#0f172a', border: '1px solid rgba(245, 158, 11, 0.3)', borderRadius: '10px', padding: '14px', overflowX: 'auto' }}>
-            <h4 style={{ margin: '0 0 10px 0', color: '#fbbf24', fontSize: '13px' }}>Control de Agendas, Citas & Anulación por Ausencia</h4>
+            <h4 style={{ margin: '0 0 10px 0', color: '#fbbf24', fontSize: '13px' }}>{isBasicMode ? 'Citas esenciales de hoy' : 'Agenda de la sede · citas y anulaciones'}</h4>
             <table style={{ width: '100%', textAlign: 'left', fontSize: '11px', color: '#cbd5e1' }}>
               <thead>
                 <tr style={{ color: '#fbbf24', borderBottom: '1px solid #334155' }}>
                   <th style={{ padding: '6px' }}>Cliente</th>
                   <th style={{ padding: '6px' }}>Barbero Asignado</th>
                   <th style={{ padding: '6px' }}>Servicio</th>
-                  <th style={{ padding: '6px' }}>Pago</th>
                   <th style={{ padding: '6px' }}>Estado</th>
+                  {!isBasicMode && <th style={{ padding: '6px' }}>Historial reciente</th>}
+                  {!isBasicMode && <th style={{ padding: '6px' }}>Pago</th>}
                   <th style={{ padding: '6px', textAlign: 'right' }}>Acciones</th>
                 </tr>
               </thead>
               <tbody>
-                {citas.map(c => (
+                {(isBasicMode ? citasDelDia : citasDeEstaSede).map(c => {
+                  const history = summarizeRecentClientHistory(citasDeEstaSede, c.cliente);
+                  return (
                   <tr key={c.id} style={{ borderBottom: '1px solid #1e293b' }}>
                     <td style={{ padding: '6px', fontWeight: 'bold', color: '#fff' }}>{c.cliente}</td>
                     <td style={{ padding: '6px', color: '#fbbf24' }}>{c.barbero}</td>
                     <td style={{ padding: '6px' }}>{c.servicio}</td>
-                    <td style={{ padding: '6px' }}>${(c.precio || 0).toLocaleString()} ({c.metodoPago || 'efectivo'})</td>
-                    <td style={{ padding: '6px' }}><span style={{ color: '#34d399', fontWeight: 'bold' }}>{c.estado}</span></td>
+                    <td style={{ padding: '6px' }}><span style={{ color: c.estado === 'cancelada' ? '#fca5a5' : c.estado === 'completada' ? '#34d399' : '#fbbf24', fontWeight: 'bold' }}>{c.estado}</span></td>
+                    {!isBasicMode && <td style={{ padding: '6px', fontSize: '9px' }}>{history ? `${history.completed} completadas · ${history.cancelled} anuladas` : 'Sin historial nominativo'}</td>}
+                    {!isBasicMode && <td style={{ padding: '6px' }}>${(c.precio || 0).toLocaleString()} ({c.metodoPago || 'efectivo'})</td>}
                     <td style={{ padding: '6px', textAlign: 'right', display: 'flex', gap: '4px', justifyContent: 'flex-end' }}>
                       {c.estado !== 'completada' && c.estado !== 'cancelada' && (
                         <button type="button" onClick={() => setCitaAReasignar(c)} style={{ padding: '4px 8px', backgroundColor: '#3b82f6', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>
@@ -3951,11 +4622,75 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
                       </button>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
+                {(isBasicMode ? citasDelDia : citasDeEstaSede).length === 0 && (
+                  <tr><td colSpan={isBasicMode ? 5 : 7} style={{ padding: '12px', color: '#94a3b8', textAlign: 'center' }}>No hay citas para mostrar.</td></tr>
+                )}
               </tbody>
             </table>
           </div>
         </div>
+      )}
+
+      {tab === 'mis_motiladas' && adminAsBarberEnabled && (
+        <section aria-label="Mis Motiladas" style={{ display: 'grid', gap: '12px' }}>
+          <div style={{ backgroundColor: '#0f172a', border: '1px solid #059669', borderRadius: '10px', padding: '12px' }}>
+            <h3 style={{ margin: '0 0 8px', color: '#34d399', fontSize: '13px' }}>Mi producción</h3>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '8px', color: '#cbd5e1', fontSize: '11px' }}>
+              <span>Hoy: {citasAdminDelDia.length} atenciones · <strong style={{ color: '#34d399' }}>${ventasAdminDelDia.totalProduced.toLocaleString('es-CO')}</strong></span>
+              <span>Este mes: {citasAdmin.filter(appointment => appointmentDate(appointment).startsWith(monthKey)).length} atenciones · <strong style={{ color: '#34d399' }}>${ventasAdminDelMes.totalProduced.toLocaleString('es-CO')}</strong></span>
+            </div>
+          </div>
+
+          <form onSubmit={handleRegisterAdminService} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px', backgroundColor: '#0f172a', border: '1px solid rgba(245, 158, 11, 0.35)', borderRadius: '10px', padding: '12px' }}>
+            <h3 style={{ gridColumn: '1 / -1', margin: 0, color: '#fbbf24', fontSize: '12px' }}>Registrar servicio atendido sin cita</h3>
+            <input
+              aria-label="Servicio realizado por el administrador"
+              list="admin-barber-services"
+              value={adminServiceName}
+              onChange={event => {
+                const serviceName = event.target.value;
+                setAdminServiceName(serviceName);
+                const selectedService = servicios.find(service => service.nombre === serviceName);
+                if (selectedService) setAdminServicePrice(Number(selectedService.precio) || 0);
+              }}
+              placeholder="Nombre del servicio"
+              required
+              style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '8px', borderRadius: '6px', fontSize: '11px' }}
+            />
+            <datalist id="admin-barber-services">
+              {servicios.map(service => <option key={service.id} value={service.nombre} />)}
+            </datalist>
+            <input aria-label="Precio del servicio del administrador" type="number" min="0" value={adminServicePrice} onChange={event => setAdminServicePrice(event.target.value)} placeholder="Valor COP" required style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '8px', borderRadius: '6px', fontSize: '11px' }} />
+            <select aria-label="Método de pago del servicio del administrador" value={adminPaymentMethod} onChange={event => setAdminPaymentMethod(event.target.value)} style={{ backgroundColor: '#020617', color: '#34d399', border: '1px solid #334155', padding: '8px', borderRadius: '6px', fontSize: '11px' }}>
+              <option value="efectivo">Efectivo</option>
+              <option value="transferencia">Transferencia</option>
+            </select>
+            <button type="submit" disabled={adminServiceSaving} style={{ backgroundColor: adminServiceSaving ? '#475569' : '#059669', color: '#fff', border: 0, borderRadius: '6px', padding: '8px', fontSize: '11px', fontWeight: 'bold', cursor: adminServiceSaving ? 'wait' : 'pointer' }}>
+              {adminServiceSaving ? 'Guardando…' : 'Registrar atención'}
+            </button>
+          </form>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '10px' }}>
+            {citasAdmin.map(appointment => (
+              <article key={appointment.id} style={{ backgroundColor: '#0f172a', border: '1px solid #334155', borderRadius: '9px', padding: '11px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+                  <strong style={{ color: '#fff', fontSize: '12px' }}>{appointment.cliente}</strong>
+                  <span style={{ color: appointment.estado === 'completada' ? '#34d399' : appointment.estado === 'cancelada' ? '#fca5a5' : '#fbbf24', fontSize: '10px', fontWeight: 'bold' }}>{appointment.estado}</span>
+                </div>
+                <p style={{ margin: '5px 0', color: '#cbd5e1', fontSize: '10px' }}>{appointment.servicio} · {appointment.fecha} {appointment.hora}</p>
+                <strong style={{ color: '#34d399', fontSize: '11px' }}>${appointmentRevenue(appointment).toLocaleString('es-CO')}</strong>
+                {appointment.estado !== 'completada' && appointment.estado !== 'cancelada' && (
+                  <button type="button" onClick={() => onActualizarCita(appointment.id, { estado: 'completada', registradoEnApp: true }).catch(error => alert(error.message || 'No se pudo marcar la atención como completada.'))} style={{ display: 'block', marginTop: '8px', padding: '6px 9px', backgroundColor: '#064e3b', color: '#34d399', border: '1px solid #059669', borderRadius: '5px', fontSize: '10px', fontWeight: 'bold', cursor: 'pointer' }}>
+                    Marcar corte completado
+                  </button>
+                )}
+              </article>
+            ))}
+            {!citasAdmin.length && <p style={{ gridColumn: '1 / -1', margin: 0, padding: '16px', backgroundColor: '#0f172a', borderRadius: '8px', color: '#94a3b8', textAlign: 'center', fontSize: '11px' }}>Todavía no tienes citas asignadas.</p>}
+          </div>
+        </section>
       )}
 
       {tab === 'incentivos' && (
@@ -3982,7 +4717,7 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
                 <select value={nuevoIncDestinatario} onChange={(e) => setNuevoIncDestinatario(e.target.value)} style={{ width: '100%', backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '8px', borderRadius: '6px', fontSize: '11px', boxSizing: 'border-box' }}>
                   <option value="Todos los Clientes">Todos los Clientes</option>
                   <option value="Todos los Barberos">Todos los Barberos</option>
-                  {barberosDeEstaSede.map(b => (
+                  {barberosDeEstaSede.filter(b => !b.esBarberoAdministrador).map(b => (
                     <option key={b.id} value={b.nombre}>Barbero: {b.nombre}</option>
                   ))}
                 </select>
@@ -4037,7 +4772,7 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
 
       {tab === 'barberos' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-          <div style={{ backgroundColor: '#0f172a', border: '1px solid rgba(245, 158, 11, 0.4)', padding: '16px', borderRadius: '12px' }}>
+          {!isBasicMode && <div style={{ backgroundColor: '#0f172a', border: '1px solid rgba(245, 158, 11, 0.4)', padding: '16px', borderRadius: '12px' }}>
             <h3 style={{ margin: '0 0 10px 0', color: '#fbbf24', fontSize: '14px', display: 'flex', alignItems: 'center', gap: '6px' }}>
               <DollarSign style={{ width: '16px', height: '16px' }} /> Configuración Flexible de Cobro por Silla (Monto Fijo o Porcentaje)
             </h3>
@@ -4071,7 +4806,7 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
                 />
               </div>
             </div>
-          </div>
+          </div>}
 
           <form onSubmit={handleAgregarBarbero} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '6px', backgroundColor: '#0f172a', padding: '10px', borderRadius: '8px', border: '1px solid rgba(245, 158, 11, 0.3)' }}>
             <input type="text" placeholder="Nombre completo..." value={nuevoNombreBarbero} onChange={(e) => setNuevoNombreBarbero(e.target.value)} style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '6px', borderRadius: '4px', fontSize: '11px' }} required />
@@ -4096,7 +4831,6 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
                   </p>
                   {b.outOfHoursPaused && <p style={{ margin: '4px 0', color: '#fbbf24', fontSize: '10px' }}>Pausa por horario habitual activa; no afecta silla ni pagos.</p>}
                 </div>
-                 
                 <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
                   <button type="button" onClick={() => cambiarPausaFueraHorario(b)} disabled={outsideHoursSavingId === b.id} style={{ backgroundColor: b.outOfHoursPaused ? '#065f46' : '#78350f', color: '#fff', border: 'none', padding: '4px 8px', borderRadius: '4px', fontSize: '10px', fontWeight: 'bold', cursor: outsideHoursSavingId === b.id ? 'wait' : 'pointer' }}>
                     {outsideHoursSavingId === b.id ? 'Guardando…' : b.outOfHoursPaused ? 'Reanudar por horario' : 'Pausar por horario'}
@@ -4299,7 +5033,7 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onActualizarCita, o
   );
 }
 
-function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig, guardarConfiguracionPlataforma, barberos, setBarberos, tenants, setTenants, perfilesIndependientes, setPerfilesIndependientes, onSaveProfileFields, setActiveRole, setTenantVistaDesarrolladorId, setPerfilVistaDesarrolladorId, setPlatformSettingsError, incentivos, setIncentivos, credencialesAdmin, setCredencialesAdmin, superAdminCreds, setSuperAdminCreds }) {
+function VistaSuperAdmin({ usuarioAutenticado, platformDeveloperConfig, setPlatformDeveloperConfig, currentTime, citas, setCitas, devConfig, setDevConfig, guardarConfiguracionPlataforma, barberos, setBarberos, tenants, setTenants, perfilesIndependientes, setPerfilesIndependientes, onSaveProfileFields, setActiveRole, setTenantVistaDesarrolladorId, setPerfilVistaDesarrolladorId, setPlatformSettingsError, incentivos, setIncentivos, credencialesAdmin, setCredencialesAdmin, superAdminCreds, setSuperAdminCreds }) {
   const [nombrePlataforma, setNombrePlataforma] = useState(devConfig?.nombrePlataforma || 'GOL CUT BARBER');
   const [whatsapp, setWhatsapp] = useState(devConfig?.whatsappSoporte || '573001234567');
   const [nuevaClaveDesarrollador, setNuevaClaveDesarrollador] = useState('');
@@ -4345,6 +5079,31 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
   });
   const platformSettingsRequest = useRef(0);
   const tenantsDeBarberia = tenants.filter(tenant => tenant.entityType !== 'independent');
+
+  useEffect(() => {
+    if (!supabaseConfigured || !supabase) {
+      setActivationRevenueLoading(false);
+      return undefined;
+    }
+    let active = true;
+    setActivationRevenueLoading(true);
+    loadActivationCodeFinancials(supabase)
+      .then(revenue => {
+        if (active) {
+          setActivationRevenue(revenue);
+          setActivationRevenueError('');
+        }
+      })
+      .catch(error => {
+        if (active) setActivationRevenueError(error.message || 'No se pudieron cargar los ingresos de PIN.');
+      })
+      .finally(() => {
+        if (active) setActivationRevenueLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
   
   const [nuevoSuperUser, setNuevoSuperUser] = useState(superAdminCreds.username);
   const [nuevoSuperPass, setNuevoSuperPass] = useState(superAdminCreds.password);
@@ -4403,7 +5162,52 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
   const [newIndependentUiMode, setNewIndependentUiMode] = useState('full');
   const [newIndependentShowChairRent, setNewIndependentShowChairRent] = useState(false);
   const [selfManagementControlsError, setSelfManagementControlsError] = useState('');
+  const [manualAccountLockBusyKey, setManualAccountLockBusyKey] = useState('');
   const [independentWarningControlsError, setIndependentWarningControlsError] = useState('');
+  const [activationCode, setActivationCode] = useState('');
+  const [activationTarget, setActivationTarget] = useState('');
+  const [platformControlsBusy, setPlatformControlsBusy] = useState(false);
+  const [platformControlsError, setPlatformControlsError] = useState('');
+  const [platformControlsMessage, setPlatformControlsMessage] = useState('');
+  const [developerSettingsSaving, setDeveloperSettingsSaving] = useState(false);
+  const [developerSettingsError, setDeveloperSettingsError] = useState('');
+  const [developerSettingsMessage, setDeveloperSettingsMessage] = useState('');
+  const [paymentMethodLabel, setPaymentMethodLabel] = useState(platformDeveloperConfig?.payment_method_label || '');
+  const [paymentAccountNumber, setPaymentAccountNumber] = useState(platformDeveloperConfig?.payment_account_number || '');
+  const [paymentBrebKey, setPaymentBrebKey] = useState(platformDeveloperConfig?.payment_breb_key || '');
+  const [paymentAccountHolder, setPaymentAccountHolder] = useState(platformDeveloperConfig?.payment_account_holder || '');
+  const [paymentLinkUrl, setPaymentLinkUrl] = useState(platformDeveloperConfig?.payment_link_url || '');
+  const [heartbeatEnabled, setHeartbeatEnabled] = useState(platformDeveloperConfig?.dev_heartbeat_enabled === true);
+  const [inactivityDays, setInactivityDays] = useState(String(platformDeveloperConfig?.dev_inactivity_days ?? 30));
+  const [successorName, setSuccessorName] = useState(platformDeveloperConfig?.successor_name || '');
+  const [successorEmail, setSuccessorEmail] = useState(platformDeveloperConfig?.successor_email || '');
+  const [successorProfileId, setSuccessorProfileId] = useState('');
+  const [coDeveloperAction, setCoDeveloperAction] = useState('keep');
+  const [activationDays, setActivationDays] = useState('30');
+  const [activationPlanType, setActivationPlanType] = useState('shop');
+  const [activationPriceCop, setActivationPriceCop] = useState('');
+  const [generatedPin, setGeneratedPin] = useState('');
+  const [activationPinSaving, setActivationPinSaving] = useState(false);
+  const [activationPinError, setActivationPinError] = useState('');
+  const [activationRevenue, setActivationRevenue] = useState({
+    independent: 0,
+    shop: 0,
+    total: 0,
+    periods: { today: 0, yesterday: 0, currentMonth: 0, previousMonth: 0, currentYear: 0, previousYear: 0 }
+  });
+  const [activationRevenueLoading, setActivationRevenueLoading] = useState(false);
+  const [activationRevenueError, setActivationRevenueError] = useState('');
+  const activationRevenuePeriods = activationRevenue.periods || {};
+  const formatRevenueCop = amount => new Intl.NumberFormat('es-CO', {
+    style: 'currency',
+    currency: 'COP',
+    maximumFractionDigits: 0
+  }).format(amount || 0);
+  const formatRevenueVariation = (current, previous) => {
+    if (previous === 0) return current === 0 ? '0,0 %' : 'Sin base anterior';
+    const variation = ((current - previous) / previous) * 100;
+    return `${variation > 0 ? '+' : ''}${variation.toFixed(1)} %`;
+  };
 
   useEffect(() => {
     if (!supabaseConfigured) {
@@ -4849,7 +5653,12 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
   };
 
   const updateSelfManagementTimer = async (profile, action) => {
-    const profileId = profile?.authUserId || profile?.id;
+    const profileId = profile?.authUserId
+      || profile?.user_id
+      || profile?.userId
+      || profile?.profile_id
+      || profile?.profileId
+      || profile?.id;
     if (!profileId) {
       setSelfManagementControlsError('No se pudo identificar el perfil del barbero para configurar la autogestión.');
       return;
@@ -4865,6 +5674,8 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
       next.startedAt = new Date(now).toISOString();
       next.expiresAt = new Date(now + SELF_MANAGEMENT_TRIAL_MS).toISOString();
       next.remainingMs = SELF_MANAGEMENT_TRIAL_MS;
+    } else if (action === 'deactivate') {
+      next.enabled = false;
     } else if (action === 'hide') {
       next.hidden = !previous.hidden;
     } else if (action === 'pause') {
@@ -4897,16 +5708,21 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
   };
 
   const updateSiteSelfManagementTimers = async (tenantId, action) => {
-    const linkedBarbers = barberos.filter(barber => barber.sedeId === tenantId);
-    if (!linkedBarbers.length) {
+    const linkedProfiles = [
+      ...barberos.filter(barber => barber.sedeId === tenantId),
+      ...perfilesIndependientes.filter(profile => profile.sedeId === tenantId)
+    ];
+    if (!linkedProfiles.length) {
       setSelfManagementControlsError('Esta sede todavía no tiene barberos vinculados.');
       return;
     }
-    await Promise.all(linkedBarbers.map(barber => updateSelfManagementTimer(barber, action)));
+    await Promise.all(linkedProfiles.map(profile => updateSelfManagementTimer(profile, action)));
   };
 
   const getSelfManagementState = (profile) => (
-    profile.barberSelfManagement || readSelfManagementTimer(profile.authUserId || profile.id)
+    profile.barberSelfManagement || readSelfManagementTimer(
+      profile.authUserId || profile.user_id || profile.userId || profile.profile_id || profile.profileId || profile.id
+    )
   );
 
   const handleSetIndependentWarning = async (profile, value) => {
@@ -5211,7 +6027,131 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
     }
   };
 
+  const handleManualAccountLock = async (account, locked) => {
+    const targetKind = account.kind === 'tenant' ? 'tenant' : 'booking_entity';
+    const savingKey = `${targetKind}:${account.id}`;
+    setManualAccountLockBusyKey(savingKey);
+    try {
+      let result;
+      if (supabaseConfigured) {
+        const updateAccessCredential = action => requestStaffApi('/api/staff/credentials', {
+          method: 'PATCH',
+          body: JSON.stringify({ userId: account.userId, action })
+        });
+        if (locked) {
+          await updateAccessCredential('revoke');
+          try {
+            result = await updateManualAccountLock(supabase, {
+              targetKind,
+              targetId: account.id,
+              userId: account.userId,
+              locked,
+              now: new Date(currentTime)
+            });
+          } catch (error) {
+            try {
+              await updateAccessCredential('activate');
+            } catch (rollbackError) {
+              throw new Error(`No se pudo completar el bloqueo (${error.message}) ni restaurar el acceso (${rollbackError.message}).`);
+            }
+            throw error;
+          }
+        } else {
+          result = await updateManualAccountLock(supabase, {
+            targetKind,
+            targetId: account.id,
+            userId: account.userId,
+            locked,
+            now: new Date(currentTime)
+          });
+          try {
+            await updateAccessCredential('activate');
+          } catch (error) {
+            try {
+              await updateManualAccountLock(supabase, {
+                targetKind,
+                targetId: account.id,
+                userId: account.userId,
+                locked: true,
+                now: new Date(currentTime)
+              });
+            } catch (rollbackError) {
+              throw new Error(`No se pudo reactivar la cuenta (${error.message}) ni restaurar su bloqueo (${rollbackError.message}).`);
+            }
+            throw error;
+          }
+        }
+      } else {
+        result = {
+          profile: { id: account.userId, disabled_at: locked ? new Date(currentTime).toISOString() : null },
+          entity: targetKind === 'booking_entity'
+            ? { id: account.id, user_id: account.userId, access_blocked: locked }
+            : null
+        };
+      }
+      const accessDisabled = Boolean(result.profile.disabled_at);
+      const accessBlocked = result.entity?.access_blocked ?? locked;
+
+      setTenants(current => current.map(tenant => (
+        tenant.authUserId === account.userId || (targetKind === 'tenant' && tenant.id === account.id)
+          ? { ...tenant, accessDisabled }
+          : tenant
+      )));
+      setBarberos(current => current.map(barber => (
+        barber.authUserId === account.userId || (targetKind === 'booking_entity' && barber.id === account.id)
+          ? {
+            ...barber,
+            accessDisabled,
+            ...(targetKind === 'booking_entity' ? { accessBlocked } : {})
+          }
+          : barber
+      )));
+      setPerfilesIndependientes(current => current.map(profile => (
+        profile.authUserId === account.userId || (targetKind === 'booking_entity' && profile.id === account.id)
+          ? {
+            ...profile,
+            accessDisabled,
+            ...(targetKind === 'booking_entity' ? { accessBlocked } : {})
+          }
+          : profile
+      )));
+    } finally {
+      setManualAccountLockBusyKey('');
+    }
+  };
+
+  const toggleManualLockFromDeveloperCard = async (account, locked) => {
+    try {
+      await handleManualAccountLock(account, locked);
+    } catch (error) {
+      alert(error.message || 'No se pudo actualizar el bloqueo manual de la cuenta.');
+    }
+  };
+
+  const handleToggleAutoExpirationExempt = async (account, exempt) => {
+    if (!supabaseConfigured || !supabase) throw new Error('Conecta Supabase para guardar la exención.');
+    const table = account.kind === 'tenant' ? 'tenants' : 'booking_entities';
+    const { data, error } = await supabase
+      .from(table)
+      .update({ auto_expiration_exempt: exempt })
+      .eq('id', account.id)
+      .select('id,auto_expiration_exempt')
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) throw new Error('No se encontró la cuenta para actualizar su exención.');
+
+    const updateAccount = item => item.id === account.id
+      ? { ...item, auto_expiration_exempt: data.auto_expiration_exempt }
+      : item;
+    if (account.kind === 'tenant') setTenants(current => current.map(updateAccount));
+    else setPerfilesIndependientes(current => current.map(updateAccount));
+  };
+
   const handleRenewSubscription = async (account, plan) => {
+    if (supabaseConfigured && !platformDeveloperConfig) {
+      throw new Error('No se pudo verificar el modo seguro; la renovación quedó bloqueada.');
+    }
+    assertPlatformBillingAllowed(platformDeveloperConfig);
     const subscriptionPatch = {
       subscriptionDays: plan.subscriptionDays,
       isIndefinite: plan.isIndefinite
@@ -5353,35 +6293,11 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
   };
 
   const handleBloquearIndependiente = async (account) => {
-    if (cicloDePagoVencido(account, currentTime)) {
-      alert('La suscripción venció. El desarrollador debe asignar un nuevo plan.');
-      return;
-    }
-    const accessBlocked = !barberoAccesoAnulado(account);
-    try {
-      let updatedEntity;
-      if (supabaseConfigured) {
-        const result = await requestStaffApi('/api/staff/update', {
-          method: 'PATCH',
-          body: JSON.stringify({ entityId: account.id, accessBlocked })
-        });
-        updatedEntity = result.entity;
-      }
-      const savedAccessBlocked = updatedEntity ? Boolean(updatedEntity.access_blocked) : accessBlocked;
-      setPerfilesIndependientes(current => current.map(item => item.id === account.id ? {
-        ...item,
-        accessBlocked: savedAccessBlocked,
-        active: updatedEntity?.active ?? !savedAccessBlocked,
-        isLocked: savedAccessBlocked || cicloDePagoVencido(account, currentTime),
-        expiresAt: updatedEntity?.expires_at || account.expiresAt,
-        isIndefinite: updatedEntity?.is_indefinite ?? account.isIndefinite
-      } : item));
-      alert(savedAccessBlocked
-        ? `Acceso bloqueado para ${account.nombreBarberia}.`
-        : `Acceso activado para ${account.nombreBarberia}.`);
-    } catch (error) {
-      alert(error.message || 'No se pudo cambiar el bloqueo del perfil independiente.');
-    }
+    await toggleManualLockFromDeveloperCard({
+      kind: 'independent',
+      id: account.id,
+      userId: account.authUserId
+    }, !Boolean(account.accessBlocked || account.accessDisabled));
   };
 
   const handleGuardarCredencialesSuperAdmin = (e) => {
@@ -5847,6 +6763,201 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
     setActiveRole('barbero_independiente');
   };
 
+  const redeemCode = async (event) => {
+    event.preventDefault();
+    setPlatformControlsBusy(true);
+    setPlatformControlsError('');
+    setPlatformControlsMessage('');
+    try {
+      if (!supabaseConfigured || !supabase) throw new Error('Conecta Supabase para canjear códigos.');
+      const [targetKind, targetId] = activationTarget.split('|');
+      const result = await redeemActivationCode(supabase, {
+        code: activationCode,
+        targetId,
+        targetKind,
+        actor: {
+          id: usuarioAutenticado?.id,
+          display_name: usuarioAutenticado?.nombre,
+          email: usuarioAutenticado?.email,
+          role: 'developer'
+        },
+        developerConfig: platformDeveloperConfig
+      });
+      const patch = {
+        subscription_expires_at: result.subscriptionExpiresAt,
+        autoSubscriptionLocked: evaluateAutoSubscriptionLock(
+          result.account,
+          platformDeveloperConfig,
+          currentTime
+        )
+      };
+      if (targetKind === 'tenant') {
+        setTenants(current => current.map(account => account.id === targetId ? { ...account, ...patch } : account));
+      } else {
+        setBarberos(current => current.map(account => account.id === targetId ? { ...account, ...patch } : account));
+        setPerfilesIndependientes(current => current.map(account => account.id === targetId ? { ...account, ...patch } : account));
+      }
+      setActivationCode('');
+      setPlatformControlsMessage(`Código canjeado. Nueva fecha de vencimiento: ${new Date(result.subscriptionExpiresAt).toLocaleDateString()}.`);
+      await refreshActivationRevenue();
+    } catch (error) {
+      setPlatformControlsError(error.message || 'No se pudo canjear el código.');
+    } finally {
+      setPlatformControlsBusy(false);
+    }
+  };
+
+  const toggleAutoBilling = async () => {
+    if (!supabaseConfigured || !supabase || !platformDeveloperConfig) {
+      setDeveloperSettingsError('No se pudo cargar platform_developer_config en Supabase.');
+      return;
+    }
+    setDeveloperSettingsSaving(true);
+    setDeveloperSettingsError('');
+    setDeveloperSettingsMessage('');
+    try {
+      const updated = await updateDeveloperConfigFields(supabase, platformDeveloperConfig, {
+        auto_billing_enabled: platformDeveloperConfig.auto_billing_enabled !== true
+      });
+      setPlatformDeveloperConfig(updated);
+      setDeveloperSettingsMessage(`Cobro y corte automático ${updated.auto_billing_enabled ? 'activados' : 'desactivados'}.`);
+    } catch (error) {
+      setDeveloperSettingsError(error.message || 'No se pudo cambiar el cobro automático.');
+    } finally {
+      setDeveloperSettingsSaving(false);
+    }
+  };
+
+  const saveDeveloperSettings = async (event) => {
+    event.preventDefault();
+    setDeveloperSettingsSaving(true);
+    setDeveloperSettingsError('');
+    setDeveloperSettingsMessage('');
+    try {
+      if (!supabaseConfigured || !supabase || !platformDeveloperConfig) {
+        throw new Error('Conecta Supabase y carga la configuración del desarrollador antes de guardar.');
+      }
+      const inactivityDaysValue = Number(inactivityDays);
+      if (!Number.isInteger(inactivityDaysValue) || inactivityDaysValue < 1) {
+        throw new Error('Los días de inactividad deben ser un entero igual o mayor a 1.');
+      }
+      if (paymentLinkUrl.trim()) {
+        const paymentUrl = new URL(paymentLinkUrl.trim());
+        if (!['http:', 'https:'].includes(paymentUrl.protocol)) {
+          throw new Error('El enlace de pago debe usar HTTPS o HTTP.');
+        }
+      }
+
+      let configBeforeSave = platformDeveloperConfig;
+      if (coDeveloperAction !== 'keep') {
+        if (!successorProfileId.trim()) throw new Error('Ingresa el UUID del perfil para modificar is_co_developer.');
+        if (['assign', 'transfer'].includes(coDeveloperAction)) {
+          if (!successorEmail.trim()) throw new Error('Ingresa el correo del co-desarrollador o sucesor.');
+          const ownership = await assignOrTransferDeveloperOwnership(supabase, {
+            targetUserId: successorProfileId.trim(),
+            targetEmail: successorEmail,
+            transfer: coDeveloperAction === 'transfer',
+            actor: {
+              id: usuarioAutenticado?.id,
+              display_name: usuarioAutenticado?.nombre,
+              email: usuarioAutenticado?.email,
+              role: 'developer'
+            },
+            developerConfig: platformDeveloperConfig
+          });
+          if (coDeveloperAction === 'transfer') {
+            configBeforeSave = { ...platformDeveloperConfig, successor_email: ownership.successorEmail };
+          }
+        } else {
+          const { data, error } = await supabase
+            .from('user_profiles')
+            .update({ is_co_developer: false })
+            .eq('id', successorProfileId.trim())
+            .select('id')
+            .maybeSingle();
+          if (error) throw error;
+          if (!data) throw new Error('No se encontró el perfil para retirar el acceso de co-desarrollador.');
+        }
+      }
+
+      const updated = await updateDeveloperConfigFields(supabase, configBeforeSave, {
+        payment_method_label: paymentMethodLabel.trim() || null,
+        payment_account_number: paymentAccountNumber.trim() || null,
+        payment_breb_key: paymentBrebKey.trim() || null,
+        payment_account_holder: paymentAccountHolder.trim() || null,
+        payment_link_url: paymentLinkUrl.trim() || null,
+        dev_heartbeat_enabled: heartbeatEnabled,
+        dev_inactivity_days: inactivityDaysValue,
+        successor_name: successorName.trim() || null,
+        successor_email: successorEmail.trim().toLowerCase() || null
+      });
+      setPlatformDeveloperConfig(updated);
+      setDeveloperSettingsMessage('Configuración de recaudo, prueba de vida y sucesión guardada.');
+    } catch (error) {
+      setDeveloperSettingsError(error.message || 'No se pudo guardar la configuración del desarrollador.');
+    } finally {
+      setDeveloperSettingsSaving(false);
+    }
+  };
+
+  const generateActivationPin = async (event) => {
+    event.preventDefault();
+    setActivationPinSaving(true);
+    setActivationPinError('');
+    setGeneratedPin('');
+    try {
+      if (!supabaseConfigured || !supabase) throw new Error('Conecta Supabase para generar PIN.');
+      if (!platformDeveloperConfig) throw new Error('No se pudo verificar el modo seguro; la generación de PIN quedó bloqueada.');
+      assertPlatformBillingAllowed(platformDeveloperConfig);
+      const code = await createActivationCode(supabase, {
+        days: activationDays,
+        planType: activationPlanType,
+        priceCop: activationPriceCop
+      });
+      setGeneratedPin(code.code);
+      setActivationPriceCop('');
+      const revenue = await loadActivationCodeFinancials(supabase);
+      setActivationRevenue(revenue);
+      setActivationRevenueError('');
+    } catch (error) {
+      setActivationPinError(error.message || 'No se pudo generar el PIN.');
+    } finally {
+      setActivationPinSaving(false);
+    }
+  };
+
+  const refreshActivationRevenue = async () => {
+    if (!supabaseConfigured || !supabase) {
+      setActivationRevenueError('Conecta Supabase para consultar los ingresos de PIN.');
+      return;
+    }
+    setActivationRevenueLoading(true);
+    setActivationRevenueError('');
+    try {
+      setActivationRevenue(await loadActivationCodeFinancials(supabase));
+    } catch (error) {
+      setActivationRevenueError(error.message || 'No se pudieron cargar los ingresos de PIN.');
+    } finally {
+      setActivationRevenueLoading(false);
+    }
+  };
+
+  const copyGeneratedPin = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('El navegador no permite copiar el PIN.');
+      await navigator.clipboard.writeText(generatedPin);
+      setActivationPinError('');
+    } catch (error) {
+      setActivationPinError(error.message || 'No se pudo copiar el PIN.');
+    }
+  };
+
+  const activationTargets = [
+    ...tenants.map(account => ({ id: account.id, name: account.nombreBarberia, kind: 'tenant' })),
+    ...barberos.map(account => ({ id: account.id, name: account.nombre, kind: 'booking_entity' })),
+    ...perfilesIndependientes.map(account => ({ id: account.id, name: account.nombreBarberia, kind: 'booking_entity' }))
+  ];
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', width: '100%', boxSizing: 'border-box' }}>
       <div style={{ borderBottom: '1px solid rgba(245, 158, 11, 0.2)', paddingBottom: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -5860,6 +6971,160 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
       </div>
 
       <RoleGuide role="developer" />
+
+      <section style={{ backgroundColor: '#0f172a', border: '1px solid #f59e0b', padding: '16px', borderRadius: '12px' }}>
+        <h3 style={{ margin: '0 0 8px', color: '#fbbf24', fontSize: '14px' }}>Cobro y corte automático por vencimiento</h3>
+        <p style={{ margin: '0 0 10px', color: '#cbd5e1', fontSize: '11px' }}>Control independiente de pausas de agenda, prueba de autogestión y caducidad de contraseñas.</p>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Cobro automático por vencimiento"
+            aria-checked={platformDeveloperConfig?.auto_billing_enabled === true}
+            disabled={!supabaseConfigured || !platformDeveloperConfig || developerSettingsSaving}
+            onClick={toggleAutoBilling}
+            style={{ width: '48px', height: '26px', padding: '3px', border: 0, borderRadius: '999px', backgroundColor: platformDeveloperConfig?.auto_billing_enabled === true ? '#b45309' : '#475569', cursor: !supabaseConfigured || !platformDeveloperConfig || developerSettingsSaving ? 'not-allowed' : 'pointer' }}
+          >
+            <span aria-hidden="true" style={{ display: 'block', width: '20px', height: '20px', borderRadius: '50%', backgroundColor: '#fff', transform: platformDeveloperConfig?.auto_billing_enabled === true ? 'translateX(22px)' : 'translateX(0)', transition: 'transform 150ms ease' }} />
+          </button>
+          <strong style={{ color: platformDeveloperConfig?.auto_billing_enabled === true ? '#fbbf24' : '#cbd5e1', fontSize: '12px' }}>
+            {platformDeveloperConfig?.auto_billing_enabled === true ? 'Activado' : 'Desactivado'}
+          </strong>
+          <span style={{ color: '#94a3b8', fontSize: '11px' }}>Las cuentas exentas y la gracia configurada conservan su propio estado.</span>
+        </div>
+      </section>
+
+      <section style={{ backgroundColor: '#0f172a', border: '1px solid #b45309', padding: '16px', borderRadius: '12px' }}>
+        <h3 style={{ margin: '0 0 10px', color: '#fbbf24', fontSize: '14px' }}>Recaudo, prueba de vida y sucesión</h3>
+        <form onSubmit={saveDeveloperSettings} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '8px' }}>
+          <input value={paymentMethodLabel} onChange={event => setPaymentMethodLabel(event.target.value)} aria-label="Medio de pago" placeholder="Medio de pago (ej. Nequi)" style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #475569', padding: '8px', borderRadius: '6px', fontSize: '11px' }} />
+          <input value={paymentAccountNumber} onChange={event => setPaymentAccountNumber(event.target.value)} aria-label="Número de cuenta de recaudo" placeholder="Número de cuenta Nequi / Bancolombia" style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #475569', padding: '8px', borderRadius: '6px', fontSize: '11px' }} />
+          <input value={paymentBrebKey} onChange={event => setPaymentBrebKey(event.target.value)} aria-label="Llave Bre-B" placeholder="Llave Bre-B" style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #475569', padding: '8px', borderRadius: '6px', fontSize: '11px' }} />
+          <input value={paymentAccountHolder} onChange={event => setPaymentAccountHolder(event.target.value)} aria-label="Titular de la cuenta" placeholder="Titular de la cuenta" style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #475569', padding: '8px', borderRadius: '6px', fontSize: '11px' }} />
+          <input type="url" value={paymentLinkUrl} onChange={event => setPaymentLinkUrl(event.target.value)} aria-label="Enlace de pago" placeholder="Enlace de pago (opcional)" style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #475569', padding: '8px', borderRadius: '6px', fontSize: '11px' }} />
+          <label style={{ display: 'flex', alignItems: 'center', gap: '7px', color: '#fde68a', fontSize: '11px' }}>
+            <input type="checkbox" checked={heartbeatEnabled} onChange={event => setHeartbeatEnabled(event.target.checked)} />
+            Prueba de vida del desarrollador
+          </label>
+          <label style={{ color: '#cbd5e1', fontSize: '11px' }}>Días de inactividad antes del modo seguro
+            <input type="number" min="1" step="1" value={inactivityDays} onChange={event => setInactivityDays(event.target.value)} aria-label="Días de inactividad del desarrollador" style={{ display: 'block', width: '100%', boxSizing: 'border-box', marginTop: '4px', backgroundColor: '#020617', color: '#fff', border: '1px solid #475569', padding: '8px', borderRadius: '6px', fontSize: '11px' }} required />
+          </label>
+          <input value={successorName} onChange={event => setSuccessorName(event.target.value)} aria-label="Nombre del sucesor" placeholder="Nombre del co-desarrollador / sucesor" style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #475569', padding: '8px', borderRadius: '6px', fontSize: '11px' }} />
+          <input type="email" value={successorEmail} onChange={event => setSuccessorEmail(event.target.value)} aria-label="Correo del sucesor" placeholder="Correo del sucesor (vacío para quitar)" style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #475569', padding: '8px', borderRadius: '6px', fontSize: '11px' }} />
+          <input value={successorProfileId} onChange={event => setSuccessorProfileId(event.target.value)} aria-label="UUID del perfil de co-desarrollador" placeholder="UUID del perfil para cambiar is_co_developer" style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #475569', padding: '8px', borderRadius: '6px', fontSize: '11px' }} />
+          <select value={coDeveloperAction} onChange={event => setCoDeveloperAction(event.target.value)} aria-label="Acción is_co_developer" style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #475569', padding: '8px', borderRadius: '6px', fontSize: '11px' }}>
+            <option value="keep">No cambiar is_co_developer</option>
+            <option value="assign">Asignar co-desarrollador</option>
+            <option value="transfer">Transferir sucesión y retirar co-desarrolladores previos</option>
+            <option value="revoke">Desactivar is_co_developer del perfil</option>
+          </select>
+          <button type="submit" disabled={!supabaseConfigured || !platformDeveloperConfig || developerSettingsSaving} style={{ gridColumn: '1 / -1', backgroundColor: '#b45309', color: '#fff', border: 0, borderRadius: '6px', padding: '9px', fontWeight: 'bold', cursor: developerSettingsSaving ? 'wait' : 'pointer' }}>
+            {developerSettingsSaving ? 'Guardando…' : 'Guardar configuración'}
+          </button>
+        </form>
+        {developerSettingsError && <p role="alert" style={{ color: '#fca5a5', fontSize: '11px' }}>{developerSettingsError}</p>}
+        {developerSettingsMessage && <p role="status" style={{ color: '#86efac', fontSize: '11px' }}>{developerSettingsMessage}</p>}
+      </section>
+
+      <section style={{ backgroundColor: '#0f172a', border: '1px solid #ca8a04', padding: '16px', borderRadius: '12px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <div>
+            <h3 style={{ margin: '0 0 4px', color: '#fbbf24', fontSize: '14px' }}>Ingresos SaaS del desarrollador</h3>
+            <p style={{ margin: 0, color: '#94a3b8', fontSize: '11px' }}>Suma los PIN usados por tipo de plan y valor COP registrado.</p>
+          </div>
+          <button type="button" onClick={refreshActivationRevenue} disabled={!supabaseConfigured || activationRevenueLoading} style={{ backgroundColor: '#713f12', color: '#fde68a', border: '1px solid #a16207', borderRadius: '5px', padding: '6px 9px', cursor: 'pointer', fontSize: '10px' }}>Actualizar ingresos</button>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(165px, 1fr))', gap: '8px', marginTop: '10px' }}>
+          {[
+            ['Barberos Independientes', activationRevenue.independent],
+            ['Barberías Administradas', activationRevenue.shop],
+            ['Total recaudado', activationRevenue.total]
+          ].map(([label, amount]) => (
+            <div key={label} style={{ backgroundColor: '#020617', border: '1px solid #78350f', borderRadius: '7px', padding: '10px' }}>
+              <span style={{ color: '#fde68a', fontSize: '10px' }}>{label}</span>
+              <strong style={{ display: 'block', marginTop: '4px', color: '#fbbf24', fontSize: '16px' }}>{new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(amount)}</strong>
+            </div>
+          ))}
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: '8px', marginTop: '8px' }}>
+          <div style={{ backgroundColor: '#020617', border: '1px solid #334155', borderRadius: '7px', padding: '9px' }}>
+            <span style={{ color: '#cbd5e1', fontSize: '10px' }}>Hoy vs. ayer</span>
+            <p style={{ margin: '5px 0 0', color: '#fbbf24', fontSize: '12px', fontWeight: 'bold' }}>
+              Hoy: {formatRevenueCop(activationRevenuePeriods.today)}
+            </p>
+            <p style={{ margin: '3px 0 0', color: '#94a3b8', fontSize: '10px' }}>
+              Ayer: {formatRevenueCop(activationRevenuePeriods.yesterday)}
+            </p>
+          </div>
+          <div style={{ backgroundColor: '#020617', border: '1px solid #334155', borderRadius: '7px', padding: '9px' }}>
+            <span style={{ color: '#cbd5e1', fontSize: '10px' }}>Mes actual vs. anterior</span>
+            <p style={{ margin: '5px 0 0', color: '#fbbf24', fontSize: '12px', fontWeight: 'bold' }}>
+              Actual: {formatRevenueCop(activationRevenuePeriods.currentMonth)}
+            </p>
+            <p style={{ margin: '3px 0 0', color: '#94a3b8', fontSize: '10px' }}>
+              Anterior: {formatRevenueCop(activationRevenuePeriods.previousMonth)}
+            </p>
+            <p style={{ margin: '3px 0 0', color: '#fde68a', fontSize: '10px' }}>
+              Variación: {formatRevenueVariation(activationRevenuePeriods.currentMonth || 0, activationRevenuePeriods.previousMonth || 0)}
+            </p>
+          </div>
+          <div style={{ backgroundColor: '#020617', border: '1px solid #334155', borderRadius: '7px', padding: '9px' }}>
+            <span style={{ color: '#cbd5e1', fontSize: '10px' }}>Año actual vs. anterior</span>
+            <p style={{ margin: '5px 0 0', color: '#fbbf24', fontSize: '12px', fontWeight: 'bold' }}>
+              Actual: {formatRevenueCop(activationRevenuePeriods.currentYear)}
+            </p>
+            <p style={{ margin: '3px 0 0', color: '#94a3b8', fontSize: '10px' }}>
+              Anterior: {formatRevenueCop(activationRevenuePeriods.previousYear)}
+            </p>
+          </div>
+        </div>
+        {activationRevenueLoading && <p style={{ color: '#94a3b8', fontSize: '10px' }}>Actualizando movimientos…</p>}
+        {activationRevenueError && <p role="alert" style={{ color: '#fca5a5', fontSize: '11px' }}>{activationRevenueError}</p>}
+        <form onSubmit={generateActivationPin} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px', marginTop: '12px' }}>
+          <label style={{ color: '#cbd5e1', fontSize: '10px' }}>Días del PIN
+            <input type="number" list="activation-pin-day-options" min="1" step="1" value={activationDays} onChange={event => setActivationDays(event.target.value)} aria-label="Días del PIN" required style={{ display: 'block', width: '100%', boxSizing: 'border-box', marginTop: '4px', backgroundColor: '#020617', color: '#fff', border: '1px solid #475569', padding: '7px', borderRadius: '5px' }} />
+            <datalist id="activation-pin-day-options">{[30, 60, 90, 180, 365].map(days => <option key={days} value={days} />)}</datalist>
+          </label>
+          <label style={{ color: '#cbd5e1', fontSize: '10px' }}>Tipo de plan
+            <select value={activationPlanType} onChange={event => setActivationPlanType(event.target.value)} aria-label="Tipo de plan del PIN" style={{ display: 'block', width: '100%', boxSizing: 'border-box', marginTop: '4px', backgroundColor: '#020617', color: '#fff', border: '1px solid #475569', padding: '7px', borderRadius: '5px' }}>
+              <option value="shop">Barbería administrada</option>
+              <option value="independent">Barbero independiente</option>
+            </select>
+          </label>
+          <label style={{ color: '#cbd5e1', fontSize: '10px' }}>Valor en COP
+            <input type="number" min="1" step="1" value={activationPriceCop} onChange={event => setActivationPriceCop(event.target.value)} aria-label="Valor COP del PIN" required style={{ display: 'block', width: '100%', boxSizing: 'border-box', marginTop: '4px', backgroundColor: '#020617', color: '#fff', border: '1px solid #475569', padding: '7px', borderRadius: '5px' }} />
+          </label>
+          <button type="submit" disabled={!supabaseConfigured || !platformDeveloperConfig || platformDeveloperConfig.dev_safe_mode_triggered === true || activationPinSaving} style={{ alignSelf: 'end', backgroundColor: '#a16207', color: '#fff', border: 0, borderRadius: '5px', padding: '8px', fontWeight: 'bold', cursor: activationPinSaving ? 'wait' : 'pointer' }}>
+            {activationPinSaving ? 'Generando…' : 'Generar PIN'}
+          </button>
+        </form>
+        {platformDeveloperConfig?.dev_safe_mode_triggered === true && <p role="alert" style={{ color: '#fde68a', fontSize: '11px' }}>Modo seguro activo: la generación y el canje de nuevos PIN están bloqueados.</p>}
+        {activationPinError && <p role="alert" style={{ color: '#fca5a5', fontSize: '11px' }}>{activationPinError}</p>}
+        {generatedPin && (
+          <div role="status" style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '9px', flexWrap: 'wrap' }}>
+            <strong style={{ color: '#86efac', fontSize: '12px' }}>PIN generado:</strong>
+            <code style={{ color: '#fef3c7', backgroundColor: '#020617', padding: '6px 8px', borderRadius: '4px' }}>{generatedPin}</code>
+            <button type="button" onClick={copyGeneratedPin} style={{ backgroundColor: '#334155', color: '#fbbf24', border: 0, borderRadius: '4px', padding: '5px 8px', cursor: 'pointer' }}>Copiar PIN</button>
+          </div>
+        )}
+      </section>
+
+      <section style={{ backgroundColor: '#0f172a', border: '1px solid #a855f7', padding: '16px', borderRadius: '12px' }}>
+        <h3 style={{ margin: '0 0 8px', color: '#d8b4fe', fontSize: '14px' }}>Canje de PIN</h3>
+        <form onSubmit={redeemCode} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '8px' }}>
+          <input value={activationCode} onChange={event => setActivationCode(event.target.value)} aria-label="PIN de activación" placeholder="PIN prepago" required style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '8px', borderRadius: '6px', fontSize: '11px' }} />
+          <select value={activationTarget} onChange={event => setActivationTarget(event.target.value)} aria-label="Cuenta para activar" required style={{ backgroundColor: '#020617', color: '#fff', border: '1px solid #334155', padding: '8px', borderRadius: '6px', fontSize: '11px' }}>
+            <option value="">Selecciona una cuenta</option>
+            {activationTargets.map(target => <option key={`${target.kind}|${target.id}`} value={`${target.kind}|${target.id}`}>{target.name} · {target.kind === 'tenant' ? 'Sede' : 'Perfil'}</option>)}
+          </select>
+          <button type="submit" disabled={!supabaseConfigured || !platformDeveloperConfig || platformControlsBusy || platformDeveloperConfig?.dev_safe_mode_triggered === true} style={{ backgroundColor: '#7e22ce', color: '#fff', border: 0, borderRadius: '6px', padding: '8px', fontWeight: 'bold', cursor: platformControlsBusy ? 'wait' : 'pointer' }}>
+            {platformControlsBusy ? 'Procesando…' : 'Canjear PIN'}
+          </button>
+        </form>
+        {platformDeveloperConfig?.dev_safe_mode_triggered === true && <p role="alert" style={{ color: '#fde68a', fontSize: '11px' }}>Aviso institucional: el modo seguro está activo. Se bloquean canjes hasta que vuelva a entrar el desarrollador.</p>}
+        {platformControlsError && <p role="alert" style={{ color: '#fca5a5', fontSize: '11px' }}>{platformControlsError}</p>}
+        {platformControlsMessage && <p role="status" style={{ color: '#86efac', fontSize: '11px' }}>{platformControlsMessage}</p>}
+      </section>
 
       <section style={{ backgroundColor: '#0f172a', border: '1px solid #0ea5e9', padding: '16px', borderRadius: '12px' }}>
         <h3 style={{ margin: '0 0 8px', color: '#7dd3fc', fontSize: '14px' }}>Avisos de Plataforma</h3>
@@ -5995,6 +7260,8 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
         canDelete={supabaseConfigured}
         onRenewSubscription={handleRenewSubscription}
         onToggleStatus={handleGlobalAccountStatus}
+        onToggleManualLock={handleManualAccountLock}
+        onToggleAutoExpirationExempt={handleToggleAutoExpirationExempt}
         onHardDelete={handleHardDeleteAccount}
         onViewTenant={accederTenantTiempoReal}
         onViewIndependent={accederIndependienteTiempoReal}
@@ -6113,7 +7380,7 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
                   <button type="button" onClick={() => iniciarEdicionMembresia(t, 'tenant')} style={{ backgroundColor: '#7c3aed', color: '#fff', border: 'none', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>Plan / interfaz</button>
                   {previousMembershipConfigs[`tenant:${t.id}`] && <button type="button" onClick={() => handleEmergencyMembershipRevert(t, 'tenant')} style={{ backgroundColor: '#991b1b', color: '#fff', border: '1px solid #f87171', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>Reversión de Emergencia</button>}
                   {supabaseConfigured && t.authUserId && <button type="button" onClick={() => { setCuentaRestableciendoId(t.authUserId); setNuevaClaveCuenta(''); }} style={{ backgroundColor: '#3b82f6', color: '#fff', border: 'none', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>Restablecer clave</button>}
-                  {supabaseConfigured && t.authUserId && <button type="button" onClick={() => handleCambiarAccesoCuenta(t.authUserId, t.accessDisabled ? 'activate' : 'revoke')} style={{ backgroundColor: t.accessDisabled ? '#065f46' : '#7f1d1d', color: '#fff', border: 'none', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>{t.accessDisabled ? 'Habilitar acceso' : 'Anular acceso'}</button>}
+                  {t.authUserId && <button type="button" onClick={() => toggleManualLockFromDeveloperCard({ kind: 'tenant', id: t.id, userId: t.authUserId }, !Boolean(t.accessDisabled))} disabled={manualAccountLockBusyKey === `tenant:${t.id}`} style={{ backgroundColor: t.accessDisabled ? '#065f46' : '#7f1d1d', color: '#fff', border: 'none', padding: '5px 8px', borderRadius: '6px', cursor: manualAccountLockBusyKey === `tenant:${t.id}` ? 'wait' : 'pointer', fontSize: '10px', fontWeight: 'bold' }}>{manualAccountLockBusyKey === `tenant:${t.id}` ? 'Guardando…' : t.accessDisabled ? 'Desbloquear cuenta' : 'Bloquear cuenta'}</button>}
                   <button type="button" onClick={() => togglePausarTenant(t.id)} style={{ backgroundColor: t.estadoLicencia === 'Activa' ? '#78350f' : '#065f46', color: t.estadoLicencia === 'Activa' ? '#fcd34d' : '#34d399', border: 'none', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>{t.estadoLicencia === 'Activa' ? 'Pausar' : 'Activar'}</button>
                   <button type="button" onClick={() => toggleBloqueoDesarrolladorTenant(t.id)} style={{ backgroundColor: t.bloqueadoDesarrollador ? '#065f46' : '#7f1d1d', color: '#fff', border: 'none', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>{t.bloqueadoDesarrollador ? 'Quitar bloqueo técnico' : 'Bloquear por mantenimiento'}</button>
                   {!supabaseConfigured && <button type="button" onClick={() => eliminarTenant(t.id, t.nombreBarberia)} style={{ backgroundColor: '#450a0a', color: '#f87171', border: '1px solid #ef4444', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>Eliminar</button>}
@@ -6127,10 +7394,11 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
               />
 
               <section style={{ borderTop: '1px solid #1e293b', paddingTop: '8px' }}>
-                <h4 style={{ color: '#93c5fd', fontSize: '11px', margin: '0 0 4px' }}>Autogestión de silla e insumos · controles de sede</h4>
-                <p style={{ color: '#94a3b8', fontSize: '9px', margin: '0 0 7px' }}>Este temporizador controla únicamente el espacio opcional del barbero y se guarda en este navegador; no altera pagos ni bloqueos de silla.</p>
+                <h4 style={{ color: '#93c5fd', fontSize: '11px', margin: '0 0 4px' }}>Autogestión de silla e insumos · control exclusivo del desarrollador</h4>
+                <p style={{ color: '#94a3b8', fontSize: '9px', margin: '0 0 7px' }}>El desarrollador administra este espacio; se sincroniza con Supabase y este navegador, y no altera pagos ni bloqueos de silla.</p>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
                   <button type="button" onClick={() => updateSiteSelfManagementTimers(t.id, 'activate')} style={{ backgroundColor: '#1d4ed8', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: 'pointer', fontSize: '9px' }}>Activar 30 días para la sede</button>
+                  <button type="button" onClick={() => updateSiteSelfManagementTimers(t.id, 'deactivate')} style={{ backgroundColor: '#475569', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: 'pointer', fontSize: '9px' }}>Desactivar espacio por sede</button>
                   <button type="button" onClick={() => updateSiteSelfManagementTimers(t.id, 'hide')} style={{ backgroundColor: '#475569', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: 'pointer', fontSize: '9px' }}>Ocultar / mostrar por sede</button>
                   <button type="button" onClick={() => updateSiteSelfManagementTimers(t.id, 'pause')} style={{ backgroundColor: '#92400e', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: 'pointer', fontSize: '9px' }}>Pausar / reanudar por sede</button>
                   <button type="button" onClick={() => updateSiteSelfManagementTimers(t.id, 'extend')} style={{ backgroundColor: '#065f46', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: 'pointer', fontSize: '9px' }}>Extender 30 días por sede</button>
@@ -6203,8 +7471,8 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
                   </p>
                 </div>
                 <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                  <button type="button" onClick={() => handleBloquearIndependiente(pi)} disabled={cicloDePagoVencido(pi, currentTime)} style={{ backgroundColor: barberoAccesoAnulado(pi) ? '#065f46' : '#92400e', color: '#fff', border: 'none', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>
-                    {cicloDePagoVencido(pi, currentTime) ? 'Suscripción vencida' : barberoAccesoAnulado(pi) ? 'Activar acceso' : 'Bloquear acceso'}
+                  <button type="button" onClick={() => handleBloquearIndependiente(pi)} disabled={manualAccountLockBusyKey === `booking_entity:${pi.id}`} style={{ backgroundColor: pi.accessBlocked || pi.accessDisabled ? '#065f46' : '#7f1d1d', color: '#fff', border: 'none', padding: '5px 8px', borderRadius: '6px', cursor: manualAccountLockBusyKey === `booking_entity:${pi.id}` ? 'wait' : 'pointer', fontSize: '10px', fontWeight: 'bold' }}>
+                    {manualAccountLockBusyKey === `booking_entity:${pi.id}` ? 'Guardando…' : pi.accessBlocked || pi.accessDisabled ? 'Desbloquear cuenta' : 'Bloquear cuenta'}
                   </button>
                   <button type="button" onClick={() => accederIndependienteTiempoReal(pi)} style={{ backgroundColor: '#3b82f6', color: '#fff', border: 'none', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>Ver</button>
                   <button type="button" onClick={() => iniciarEdicionIndependiente(pi)} style={{ backgroundColor: '#f59e0b', color: '#020617', border: 'none', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>{supabaseConfigured ? 'Editar nombre' : 'Editar Claves'}</button>
@@ -6215,7 +7483,6 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
                   </label>
                   {previousMembershipConfigs[`independent:${pi.id}`] && <button type="button" onClick={() => handleEmergencyMembershipRevert(pi, 'independent')} style={{ backgroundColor: '#991b1b', color: '#fff', border: '1px solid #f87171', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>Reversión de Emergencia</button>}
                   {supabaseConfigured && pi.authUserId && <button type="button" onClick={() => { setCuentaRestableciendoId(pi.authUserId); setNuevaClaveCuenta(''); }} style={{ backgroundColor: '#3b82f6', color: '#fff', border: 'none', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>Restablecer clave</button>}
-                  {supabaseConfigured && pi.authUserId && <button type="button" onClick={() => handleCambiarAccesoCuenta(pi.authUserId, pi.accessDisabled ? 'activate' : 'revoke')} style={{ backgroundColor: pi.accessDisabled ? '#065f46' : '#7f1d1d', color: '#fff', border: 'none', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>{pi.accessDisabled ? 'Habilitar acceso' : 'Anular acceso'}</button>}
                   <button type="button" onClick={() => togglePausarIndependiente(pi.id)} style={{ backgroundColor: pi.estadoLicencia === 'Activa' ? '#78350f' : '#065f46', color: pi.estadoLicencia === 'Activa' ? '#fcd34d' : '#34d399', border: 'none', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>
                     {pi.estadoLicencia === 'Activa' ? 'Pausar' : 'Activar'}
                   </button>
@@ -6225,6 +7492,24 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
                   {!supabaseConfigured && <button type="button" onClick={() => eliminarPerfilIndependiente(pi.id, pi.nombreBarberia)} style={{ backgroundColor: '#450a0a', color: '#f87171', border: '1px solid #ef4444', padding: '5px 8px', borderRadius: '6px', cursor: 'pointer', fontSize: '10px', fontWeight: 'bold' }}>Eliminar</button>}
                 </div>
               </div>
+
+              <section style={{ borderTop: '1px solid #1e293b', paddingTop: '8px' }}>
+                <h4 style={{ color: '#93c5fd', fontSize: '11px', margin: '0 0 4px' }}>Espacio de insumos · control exclusivo del desarrollador</h4>
+                <p style={{ color: '#94a3b8', fontSize: '9px', margin: '0 0 7px' }}>
+                  Estado: {getSelfManagementState(pi).enabled
+                    ? getSelfManagementState(pi).blocked ? 'bloqueado' : getSelfManagementState(pi).hidden ? 'oculto' : 'activo'
+                    : 'desactivado'}
+                  {getSelfManagementState(pi).expiresAt ? ` · vence ${new Date(getSelfManagementState(pi).expiresAt).toLocaleString('es-CO')}` : ''}
+                </p>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
+                  <button type="button" onClick={() => updateSelfManagementTimer(pi, 'activate')} style={{ backgroundColor: '#1d4ed8', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: 'pointer', fontSize: '9px' }}>Activar / renovar 30 días</button>
+                  <button type="button" onClick={() => updateSelfManagementTimer(pi, 'deactivate')} disabled={!getSelfManagementState(pi).enabled} style={{ backgroundColor: '#475569', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: getSelfManagementState(pi).enabled ? 'pointer' : 'not-allowed', fontSize: '9px' }}>Desactivar espacio</button>
+                  <button type="button" onClick={() => updateSelfManagementTimer(pi, 'hide')} style={{ backgroundColor: '#475569', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: 'pointer', fontSize: '9px' }}>{getSelfManagementState(pi).hidden ? 'Mostrar espacio' : 'Ocultar espacio'}</button>
+                  <button type="button" onClick={() => updateSelfManagementTimer(pi, 'pause')} style={{ backgroundColor: '#92400e', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: 'pointer', fontSize: '9px' }}>{getSelfManagementState(pi).paused ? 'Reanudar temporizador' : 'Pausar temporizador'}</button>
+                  <button type="button" onClick={() => updateSelfManagementTimer(pi, 'extend')} style={{ backgroundColor: '#065f46', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: 'pointer', fontSize: '9px' }}>Extender 30 días</button>
+                  <button type="button" onClick={() => updateSelfManagementTimer(pi, 'block')} style={{ backgroundColor: '#7f1d1d', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: 'pointer', fontSize: '9px' }}>{getSelfManagementState(pi).blocked ? 'Habilitar espacio' : 'Bloquear espacio'}</button>
+                </div>
+              </section>
 
               <LogoUploader
                 nombre={pi.nombreBarberia}
@@ -6301,7 +7586,7 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
 
       <div style={{ backgroundColor: '#0f172a', border: '1px solid rgba(245, 158, 11, 0.3)', padding: '14px', borderRadius: '10px' }}>
         <h3 style={{ margin: '0 0 10px 0', color: '#fbbf24', fontSize: '13px' }}>{supabaseConfigured ? 'Cuentas de barberos y control de acceso' : 'Control Desarrollador: Cuentas de Barberos de la Sede'}</h3>
-        <p style={{ color: '#94a3b8', fontSize: '9px', margin: '0 0 10px' }}>Los controles de autogestión usan una preferencia local de navegador independiente del estado operativo de silla y del bloqueo por pago.</p>
+        <p style={{ color: '#94a3b8', fontSize: '9px', margin: '0 0 10px' }}>Solo el desarrollador puede activar, desactivar, ocultar o bloquear el espacio. Los ajustes se guardan en Supabase y en este navegador, separados del estado operativo de silla y del bloqueo por pago.</p>
         {selfManagementControlsError && <p role="alert" style={{ color: '#fca5a5', fontSize: '10px' }}>{selfManagementControlsError}</p>}
         {independentWarningControlsError && <p role="alert" style={{ color: '#fca5a5', fontSize: '10px' }}>{independentWarningControlsError}</p>}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '10px' }}>
@@ -6329,6 +7614,7 @@ function VistaSuperAdmin({ currentTime, citas, setCitas, devConfig, setDevConfig
                 </span>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
                   <button type="button" onClick={() => updateSelfManagementTimer(b, 'activate')} style={{ backgroundColor: '#1d4ed8', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: 'pointer', fontSize: '9px' }}>Activar 30 días</button>
+                  <button type="button" onClick={() => updateSelfManagementTimer(b, 'deactivate')} disabled={!getSelfManagementState(b).enabled} style={{ backgroundColor: '#475569', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: getSelfManagementState(b).enabled ? 'pointer' : 'not-allowed', fontSize: '9px' }}>Desactivar espacio</button>
                   <button type="button" onClick={() => updateSelfManagementTimer(b, 'hide')} style={{ backgroundColor: '#475569', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: 'pointer', fontSize: '9px' }}>{getSelfManagementState(b).hidden ? 'Mostrar espacio' : 'Ocultar espacio'}</button>
                   <button type="button" onClick={() => updateSelfManagementTimer(b, 'pause')} style={{ backgroundColor: '#92400e', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: 'pointer', fontSize: '9px' }}>{getSelfManagementState(b).paused ? 'Reanudar temporizador' : 'Pausar temporizador'}</button>
                   <button type="button" onClick={() => updateSelfManagementTimer(b, 'extend')} style={{ backgroundColor: '#065f46', color: '#fff', border: 0, borderRadius: '4px', padding: '5px 7px', cursor: 'pointer', fontSize: '9px' }}>Extender 30 días</button>

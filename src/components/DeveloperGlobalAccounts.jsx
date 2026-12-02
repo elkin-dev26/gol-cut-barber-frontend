@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import SubscriptionPlanSelector, { defaultSubscriptionPlan } from './SubscriptionPlanSelector';
 import AccountInspectionPanel from './AccountInspectionPanel';
+import { aggregateSupplyConsumption } from '../platformDeveloperLogic';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const currencyFormatter = new Intl.NumberFormat('es-CO', {
@@ -17,6 +18,17 @@ const dateFormatter = new Intl.DateTimeFormat('es-CO', {
 const monthKeyFor = (timestamp) => {
   const date = new Date(timestamp);
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const localDateKey = (date) => (
+  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+);
+
+const weekRangeFor = (timestamp) => {
+  const date = new Date(timestamp);
+  const start = new Date(date.getFullYear(), date.getMonth(), date.getDate() - ((date.getDay() + 6) % 7));
+  const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 7);
+  return [localDateKey(start), localDateKey(end)];
 };
 
 const accountExpiry = (account) => {
@@ -72,6 +84,15 @@ const isInactive = (account, now) => {
   const timestamp = lastActiveAt ? new Date(lastActiveAt).getTime() : NaN;
   return Number.isFinite(timestamp) && now - timestamp >= 30 * DAY_MS;
 };
+const withResolvedUserId = (account) => ({
+  ...account,
+  authUserId: account?.authUserId
+    || account?.user_id
+    || account?.userId
+    || account?.profile_id
+    || account?.profileId
+    || null
+});
 
 export default function DeveloperGlobalAccounts({
   tenants,
@@ -82,6 +103,8 @@ export default function DeveloperGlobalAccounts({
   canDelete,
   onRenewSubscription,
   onToggleStatus,
+  onToggleManualLock,
+  onToggleAutoExpirationExempt,
   onHardDelete,
   onViewTenant,
   onViewIndependent,
@@ -97,57 +120,80 @@ export default function DeveloperGlobalAccounts({
   const [selectedSaasPlans, setSelectedSaasPlans] = useState({});
   const [membershipOverrides, setMembershipOverrides] = useState({});
   const [selectedAccount, setSelectedAccount] = useState(null);
+  const [annualIncreasePercent, setAnnualIncreasePercent] = useState('0');
+  const [supplyPeriod, setSupplyPeriod] = useState('current_month');
+  const [supplyIntelligenceExpanded, setSupplyIntelligenceExpanded] = useState(false);
 
   const accounts = useMemo(() => {
     const now = currentTime;
     const monthKey = monthKeyFor(now);
+    const [weekStartKey, weekEndKey] = weekRangeFor(now);
     const independentIds = new Set(independentProfiles.map(profile => profile.id));
+    const getStats = (matchesAccount) => {
+      const month = summarizeMonth(appointments, appointment => (
+        matchesAccount(appointment)
+        && String(appointment.fecha || '').slice(0, 7) === monthKey
+      ));
+      const week = summarizeMonth(appointments, appointment => {
+        const dateKey = String(appointment.fecha || '').slice(0, 10);
+        return matchesAccount(appointment) && dateKey >= weekStartKey && dateKey < weekEndKey;
+      });
+      return { ...month, weeklyIncome: week.income };
+    };
+    const monthlySubscriptionFor = (source, targetRole) => {
+      const configuredPrice = Number(source.priceCop ?? source.price_cop);
+      if (Number.isFinite(configuredPrice) && configuredPrice > 0) return configuredPrice;
+      const planId = source.saasPlanId || source.saas_plan_id;
+      const plan = saasPlans.find(item => (
+        String(item.id) === String(planId)
+        && item.target_role === targetRole
+      ));
+      return Number(plan?.price_cop) || 0;
+    };
     const venueRows = tenants
       .filter(tenant => !independentIds.has(tenant.id))
       .map(tenant => {
-        const stats = summarizeMonth(
-          appointments,
-          appointment => appointment.establecimientoId === tenant.id
-            && String(appointment.fecha || '').slice(0, 7) === monthKey
-        );
+        const source = withResolvedUserId(tenant);
+        const stats = getStats(appointment => appointment.establecimientoId === tenant.id);
         return {
           key: `tenant:${tenant.id}`,
           kind: 'tenant',
           id: tenant.id,
           tenantId: tenant.id,
-          userId: tenant.authUserId,
+          userId: source.authUserId,
           name: tenant.nombreBarberia || tenant.id,
           role: 'Administrador de barbería',
           location: tenant.nombreBarberia || tenant.id,
-          source: tenant,
+          source,
+          manualAccessBlocked: Boolean(source.accessDisabled),
           active: isTenantActive(tenant, now),
           expiry: accountExpiry(tenant),
           isIndefinite: tenant.isIndefinite,
           lastActiveAt: tenant.lastActiveAt,
           createdAt: tenant.createdAt,
+          monthlySubscription: monthlySubscriptionFor(tenant, 'barbershop'),
           stats
         };
       });
 
     const barberRows = barbers.map(barber => {
+      const source = withResolvedUserId(barber);
       const location = tenants.find(tenant => tenant.id === barber.sedeId);
-      const stats = summarizeMonth(
-        appointments,
-        appointment => appointment.bookingEntityId === barber.id
-          && String(appointment.fecha || '').slice(0, 7) === monthKey
-      );
+      const stats = getStats(appointment => appointment.bookingEntityId === barber.id);
       return {
         key: `barber:${barber.id}`,
         kind: 'barber',
         id: barber.id,
         tenantId: barber.sedeId,
-        userId: barber.authUserId,
+        userId: source.authUserId,
         name: barber.nombre || barber.propietario || barber.username || barber.id,
         role: 'Barbero',
         location: location?.nombreBarberia || barber.sedeId || 'Sin sede',
-        source: barber,
+        source,
         tenant: location,
-        active: isTenantActive(location, now) && isEntityActive(barber, now),
+        manualAccessBlocked: Boolean(source.accessBlocked || source.accessDisabled),
+        active: isTenantActive(location ? { ...location, accessDisabled: false } : location, now)
+          && isEntityActive(barber, now),
         expiry: accountExpiry(barber),
         isIndefinite: barber.isIndefinite,
         lastActiveAt: barber.lastActiveAt,
@@ -157,34 +203,34 @@ export default function DeveloperGlobalAccounts({
     });
 
     const independentRows = independentProfiles.map(profile => {
+      const source = withResolvedUserId(profile);
       const location = tenants.find(tenant => tenant.id === (profile.sedeId || profile.id));
-      const stats = summarizeMonth(
-        appointments,
-        appointment => appointment.bookingEntityId === profile.id
-          && String(appointment.fecha || '').slice(0, 7) === monthKey
-      );
+      const stats = getStats(appointment => appointment.bookingEntityId === profile.id);
       const expiry = accountExpiry(profile);
       return {
         key: `independent:${profile.id}`,
         kind: 'independent',
         id: profile.id,
         tenantId: profile.sedeId || profile.id,
-        userId: profile.authUserId,
+        userId: source.authUserId,
         name: profile.nombreBarberia || profile.nombre || profile.id,
         role: 'Barbero independiente',
         location: profile.nombreBarberia || location?.nombreBarberia || profile.id,
-        source: profile,
-        active: isTenantActive(location || profile, now) && isEntityActive(profile, now),
+        source,
+        manualAccessBlocked: Boolean(source.accessBlocked || source.accessDisabled),
+        active: isTenantActive(location ? { ...location, accessDisabled: false } : profile, now)
+          && isEntityActive(profile, now),
         expiry,
         isIndefinite: profile.isIndefinite,
         lastActiveAt: profile.lastActiveAt,
         createdAt: profile.createdAt,
+        monthlySubscription: monthlySubscriptionFor(profile, 'independent'),
         stats
       };
     });
 
     return [...venueRows, ...barberRows, ...independentRows];
-  }, [tenants, barbers, independentProfiles, appointments, currentTime]);
+  }, [tenants, barbers, independentProfiles, appointments, currentTime, saasPlans]);
 
   const normalizedFilter = filter.trim().toLocaleLowerCase('es');
   const visibleAccounts = accounts.filter(account => (
@@ -193,6 +239,23 @@ export default function DeveloperGlobalAccounts({
       .some(value => String(value || '').toLocaleLowerCase('es').includes(normalizedFilter))
   ));
   const inactiveAccounts = accounts.filter(account => isInactive(account.source, currentTime));
+  const analysisAccounts = accounts.filter(account => ['tenant', 'independent'].includes(account.kind));
+  const activePayingAccounts = analysisAccounts.filter(account => account.active && account.monthlySubscription > 0);
+  const currentMonthlySubscriptionRevenue = activePayingAccounts.reduce(
+    (total, account) => total + account.monthlySubscription,
+    0
+  );
+  const annualIncrease = Number(annualIncreasePercent);
+  const safeAnnualIncrease = Number.isFinite(annualIncrease) && annualIncrease >= 0 ? annualIncrease : 0;
+  const projectedMonthlySubscriptionRevenue = currentMonthlySubscriptionRevenue * (1 + safeAnnualIncrease / 100);
+  const projectedAnnualSubscriptionRevenue = projectedMonthlySubscriptionRevenue * 12;
+  const activeSupplyProfiles = useMemo(() => accounts
+    .filter(account => ['barber', 'independent'].includes(account.kind) && account.active)
+    .map(account => ({ ...account.source, id: account.id })), [accounts]);
+  const supplyIntelligence = useMemo(() => aggregateSupplyConsumption(activeSupplyProfiles, {
+    period: supplyPeriod,
+    now: currentTime
+  }), [activeSupplyProfiles, supplyPeriod, currentTime]);
 
   const confirmDelete = async (account) => {
     const scope = account.kind === 'barber'
@@ -217,6 +280,28 @@ export default function DeveloperGlobalAccounts({
       await onToggleStatus(account);
     } catch (error) {
       window.alert(error.message || 'No se pudo cambiar el estado de la cuenta.');
+    } finally {
+      setBusyKey('');
+    }
+  };
+
+  const toggleManualLock = async (account) => {
+    setBusyKey(account.key);
+    try {
+      await onToggleManualLock(account, !account.manualAccessBlocked);
+    } catch (error) {
+      window.alert(error.message || 'No se pudo actualizar el bloqueo manual de la cuenta.');
+    } finally {
+      setBusyKey('');
+    }
+  };
+
+  const toggleAutoExpirationExemption = async (account, exempt) => {
+    setBusyKey(account.key);
+    try {
+      await onToggleAutoExpirationExempt(account, exempt);
+    } catch (error) {
+      window.alert(error.message || 'No se pudo actualizar la exención de corte automático.');
     } finally {
       setBusyKey('');
     }
@@ -323,11 +408,15 @@ export default function DeveloperGlobalAccounts({
                 <td style={{ padding: '9px 8px' }}>{account.role}</td>
                 <td style={{ padding: '9px 8px' }}>{account.location}</td>
                 <td style={{ padding: '9px 8px', color: account.active ? '#34d399' : '#fca5a5', fontWeight: 'bold' }}>
-                  {account.active
-                    ? 'Activo'
-                    : !account.isIndefinite && account.expiry && account.expiry.getTime() <= currentTime
-                      ? 'Suscripción vencida'
-                      : 'Anulado'}
+                  {account.manualAccessBlocked
+                    ? 'Bloqueada manualmente'
+                    : account.source.autoSubscriptionLocked
+                      ? 'Bloqueo automático'
+                      : account.active
+                        ? 'Activo'
+                        : !account.isIndefinite && account.expiry && account.expiry.getTime() <= currentTime
+                          ? 'Suscripción vencida'
+                          : 'Anulado'}
                 </td>
                 <td style={{ padding: '9px 8px', whiteSpace: 'nowrap' }}>{formatExpiry(account.expiry, account.isIndefinite)}</td>
                 <td style={{ padding: '9px 8px', color: isInactive(account.source, currentTime) ? '#fca5a5' : '#94a3b8' }}>
@@ -337,6 +426,18 @@ export default function DeveloperGlobalAccounts({
                 <td style={{ padding: '9px 8px', whiteSpace: 'nowrap' }}>{currencyFormatter.format(account.stats.income)}</td>
                 <td style={{ padding: '9px 8px' }}>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
+                    {onToggleAutoExpirationExempt && ['tenant', 'independent'].includes(account.kind) && (
+                      <label style={{ display: 'flex', alignItems: 'center', gap: '5px', color: '#fbbf24', fontSize: '10px', width: '100%' }}>
+                        <input
+                          type="checkbox"
+                          aria-label={`Exento de corte automático para ${account.name}`}
+                          checked={account.source.auto_expiration_exempt === true}
+                          disabled={busyKey === account.key}
+                          onChange={event => toggleAutoExpirationExemption(account, event.target.checked)}
+                        />
+                        Exento de corte automático
+                      </label>
+                    )}
                     <div style={{ minWidth: '170px' }}>
                       <SubscriptionPlanSelector
                         label={`Plan para ${account.name}`}
@@ -412,14 +513,27 @@ export default function DeveloperGlobalAccounts({
                     >
                       Entrar
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => toggleStatus(account)}
-                      disabled={busyKey === account.key}
-                      style={{ backgroundColor: account.active ? '#92400e' : '#047857', color: '#fff', border: 0, padding: '5px 7px', borderRadius: '5px', cursor: 'pointer' }}
-                    >
-                      {account.active ? 'Anular' : 'Activar'}
-                    </button>
+                    {account.kind === 'barber' && (
+                      <button
+                        type="button"
+                        onClick={() => toggleStatus(account)}
+                        disabled={busyKey === account.key}
+                        style={{ backgroundColor: account.active ? '#92400e' : '#047857', color: '#fff', border: 0, padding: '5px 7px', borderRadius: '5px', cursor: 'pointer' }}
+                      >
+                        {account.active ? 'Anular' : 'Activar'}
+                      </button>
+                    )}
+                    {onToggleManualLock && ['tenant', 'independent'].includes(account.kind) && (
+                      <button
+                        type="button"
+                        aria-label={`${account.manualAccessBlocked ? 'Desbloquear' : 'Bloquear'} cuenta ${account.name}`}
+                        onClick={() => toggleManualLock(account)}
+                        disabled={busyKey === account.key}
+                        style={{ backgroundColor: account.manualAccessBlocked ? '#047857' : '#7f1d1d', color: '#fff', border: 0, padding: '5px 7px', borderRadius: '5px', cursor: busyKey === account.key ? 'wait' : 'pointer', fontWeight: 'bold' }}
+                      >
+                        {account.manualAccessBlocked ? 'Desbloquear cuenta' : 'Bloquear cuenta'}
+                      </button>
+                    )}
                     {canDelete && account.id && (
                       <button
                         type="button"
@@ -443,6 +557,152 @@ export default function DeveloperGlobalAccounts({
             )}
           </tbody>
         </table>
+      </div>
+    </section>
+    <section aria-label="Inteligencia Agregada de Insumos (Consumo de Red)" style={{ backgroundColor: '#0f172a', border: '1px solid #475569', borderRadius: '10px', marginTop: '12px', padding: '12px' }}>
+      <button
+        type="button"
+        aria-expanded={supplyIntelligenceExpanded}
+        onClick={() => setSupplyIntelligenceExpanded(current => !current)}
+        style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', background: 'none', border: 0, padding: 0, color: '#fbbf24', fontSize: '13px', fontWeight: 'bold', textAlign: 'left', cursor: 'pointer' }}
+      >
+        Inteligencia Agregada de Insumos (Consumo de Red)
+        <span aria-hidden="true">{supplyIntelligenceExpanded ? '−' : '+'}</span>
+      </button>
+      {supplyIntelligenceExpanded && (
+        <div style={{ marginTop: '10px' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'end', gap: '10px', marginBottom: '10px' }}>
+            <p style={{ margin: 0, color: '#94a3b8', fontSize: '10px' }}>
+              Resumen anónimo de compras reportadas por cuentas activas; no incluye nombres de usuarios ni datos de caja.
+            </p>
+            <label style={{ color: '#cbd5e1', fontSize: '10px' }}>
+              Periodo
+              <select
+                aria-label="Periodo de inteligencia de insumos"
+                value={supplyPeriod}
+                onChange={event => setSupplyPeriod(event.target.value)}
+                style={{ display: 'block', marginTop: '4px', backgroundColor: '#020617', color: '#fff', border: '1px solid #475569', borderRadius: '5px', padding: '6px' }}
+              >
+                <option value="current_month">Mes actual</option>
+                <option value="previous_month">Mes anterior</option>
+                <option value="all_time">Acumulado</option>
+              </select>
+            </label>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '8px', marginBottom: '10px' }}>
+            <div style={{ backgroundColor: '#020617', border: '1px solid #334155', borderRadius: '6px', padding: '9px' }}>
+              <span style={{ display: 'block', color: '#94a3b8', fontSize: '9px' }}>Total gastado en la red</span>
+              <strong style={{ color: '#fbbf24', fontSize: '13px' }}>{currencyFormatter.format(supplyIntelligence.totalSpent)}</strong>
+            </div>
+            <div style={{ backgroundColor: '#020617', border: '1px solid #334155', borderRadius: '6px', padding: '9px' }}>
+              <span style={{ display: 'block', color: '#94a3b8', fontSize: '9px' }}>Ticket promedio por barbero/sede con reporte</span>
+              <strong style={{ color: '#e2e8f0', fontSize: '13px' }}>{currencyFormatter.format(supplyIntelligence.averageTicket)}</strong>
+              <span style={{ display: 'block', color: '#64748b', fontSize: '9px' }}>{supplyIntelligence.reportingAccounts} cuentas reportantes</span>
+            </div>
+          </div>
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', minWidth: '640px', borderCollapse: 'collapse', fontSize: '10px', textAlign: 'left' }}>
+              <thead>
+                <tr style={{ color: '#cbd5e1', borderBottom: '1px solid #475569' }}>
+                  {['Insumo normalizado', 'Categoría', 'Cantidad reportada', 'Precio promedio pagado', 'Gasto acumulado'].map(label => (
+                    <th key={label} scope="col" style={{ padding: '7px 6px' }}>{label}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {supplyIntelligence.itemRanking.map(item => (
+                  <tr key={`${item.category}:${item.name}`} style={{ color: '#e2e8f0', borderBottom: '1px solid #1e293b' }}>
+                    <td style={{ padding: '7px 6px' }}>{item.name}</td>
+                    <td style={{ padding: '7px 6px', color: '#94a3b8' }}>{item.category}</td>
+                    <td style={{ padding: '7px 6px' }}>{item.quantity.toLocaleString('es-CO', { maximumFractionDigits: 2 })}</td>
+                    <td style={{ padding: '7px 6px' }}>{currencyFormatter.format(item.averagePriceCop)}</td>
+                    <td style={{ padding: '7px 6px', color: '#fbbf24' }}>{currencyFormatter.format(item.totalSpent)}</td>
+                  </tr>
+                ))}
+                {!supplyIntelligence.itemRanking.length && (
+                  <tr>
+                    <td colSpan="5" style={{ padding: '10px 6px', color: '#94a3b8', textAlign: 'center' }}>No hay compras reportadas para este periodo.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </section>
+    <section aria-label="Análisis por sede y sugerencia de tarifa" style={{ backgroundColor: '#0f172a', border: '1px solid #a16207', padding: '16px', borderRadius: '12px', marginTop: '12px' }}>
+      <h3 style={{ margin: '0 0 5px', color: '#fbbf24', fontSize: '14px' }}>Análisis por sede y sugerencia de tarifa</h3>
+      <p style={{ margin: '0 0 10px', color: '#94a3b8', fontSize: '10px' }}>
+        Ingresos operativos calculados con citas completadas. La sugerencia considera alta facturación si el mes supera 20× la tarifa o la semana supera 5×.
+      </p>
+      <div style={{ overflowX: 'auto' }}>
+        <table style={{ width: '100%', minWidth: '850px', borderCollapse: 'collapse', fontSize: '10px', textAlign: 'left' }}>
+          <thead>
+            <tr style={{ color: '#cbd5e1', borderBottom: '1px solid #475569' }}>
+              {['Sede / perfil independiente', 'Facturación semanal', 'Facturación mensual', 'Suscripción mensual', 'Sobre facturación mensual', 'Sugerencia'].map(label => (
+                <th key={label} scope="col" style={{ padding: '8px 7px' }}>{label}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {analysisAccounts.map(account => {
+              const weeklyIncome = account.stats.weeklyIncome || 0;
+              const monthlyIncome = account.stats.income || 0;
+              const monthlySubscription = account.monthlySubscription || 0;
+              const subscriptionShare = monthlyIncome > 0
+                ? (monthlySubscription / monthlyIncome) * 100
+                : null;
+              const considerAdjustment = monthlySubscription > 0
+                && (monthlyIncome >= monthlySubscription * 20 || weeklyIncome >= monthlySubscription * 5);
+              return (
+                <tr key={account.key} style={{ color: '#e2e8f0', borderBottom: '1px solid #1e293b' }}>
+                  <td style={{ padding: '8px 7px' }}>
+                    <strong>{account.name}</strong>
+                    <span style={{ display: 'block', marginTop: '2px', color: '#94a3b8' }}>
+                      {account.kind === 'tenant' ? 'Barbería administrada' : 'Barbero independiente'}
+                    </span>
+                  </td>
+                  <td style={{ padding: '8px 7px', whiteSpace: 'nowrap' }}>{currencyFormatter.format(weeklyIncome)}</td>
+                  <td style={{ padding: '8px 7px', whiteSpace: 'nowrap' }}>{currencyFormatter.format(monthlyIncome)}</td>
+                  <td style={{ padding: '8px 7px', whiteSpace: 'nowrap' }}>{currencyFormatter.format(monthlySubscription)}</td>
+                  <td style={{ padding: '8px 7px' }}>{subscriptionShare === null ? '—' : `${subscriptionShare.toFixed(1)} %`}</td>
+                  <td style={{ padding: '8px 7px', color: considerAdjustment ? '#fbbf24' : '#86efac', fontWeight: 'bold' }}>
+                    {considerAdjustment ? 'Considerar ajuste / subir plan' : 'Mantener tarifa'}
+                  </td>
+                </tr>
+              );
+            })}
+            {!analysisAccounts.length && (
+              <tr>
+                <td colSpan="6" style={{ padding: '12px 7px', color: '#94a3b8', textAlign: 'center' }}>
+                  No hay sedes o perfiles independientes para analizar.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'end', gap: '10px', marginTop: '12px', padding: '10px', backgroundColor: '#020617', border: '1px solid #334155', borderRadius: '7px' }}>
+        <label style={{ color: '#cbd5e1', fontSize: '10px' }}>
+          Incremento anual simulado (%)
+          <input
+            type="number"
+            min="0"
+            step="0.1"
+            value={annualIncreasePercent}
+            onChange={event => setAnnualIncreasePercent(event.target.value)}
+            aria-label="Incremento anual simulado en porcentaje"
+            style={{ display: 'block', width: '130px', boxSizing: 'border-box', marginTop: '4px', backgroundColor: '#0f172a', color: '#fff', border: '1px solid #475569', padding: '7px', borderRadius: '5px' }}
+          />
+        </label>
+        <span style={{ color: '#94a3b8', fontSize: '10px' }}>
+          Base actual (cuentas activas): <strong style={{ color: '#e2e8f0' }}>{currencyFormatter.format(currentMonthlySubscriptionRevenue)} / mes</strong>
+        </span>
+        <span style={{ color: '#fbbf24', fontSize: '10px' }}>
+          Proyección próximo año: <strong>{currencyFormatter.format(projectedMonthlySubscriptionRevenue)} / mes</strong>
+          {' · '}
+          <strong>{currencyFormatter.format(projectedAnnualSubscriptionRevenue)} / año</strong>
+        </span>
       </div>
     </section>
     {selectedAccount && (
