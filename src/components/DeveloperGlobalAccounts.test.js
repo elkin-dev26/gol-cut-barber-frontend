@@ -129,6 +129,97 @@ test('developer supply breakdown filters by month and estimates wholesale saving
   expect(screen.getByLabelText('Ganancia potencial estimada del desarrollador')).toHaveTextContent('4.000');
 });
 
+test('supply intelligence filters day, month, and all-time purchases by barber account', () => {
+  const adminSupply = {
+    id: 'admin-supply',
+    name: 'Capa',
+    category: 'Protección',
+    quantity: 1,
+    price: 4000,
+    purchasedAt: '2026-11-18'
+  };
+  renderTable({
+    tenants: [{
+      ...tenants[0],
+      barberSupplies: [adminSupply]
+    }],
+    barbers: [
+      {
+        ...barbers[0],
+        barberSupplies: [{
+          id: 'barber-supply',
+          name: 'Pomada',
+          category: 'Styling',
+          quantity: 2,
+          unitPrice: 10000,
+          purchasedAt: '2026-11-12'
+        }]
+      },
+      {
+        id: 'admin-barber',
+        nombre: 'Admin Atiende',
+        sedeId: 'shop-1',
+        authUserId: 'admin-user',
+        esBarberoAdministrador: true,
+        barberSupplies: [adminSupply]
+      }
+    ],
+    independentProfiles: [{
+      id: 'independent-1',
+      nombreBarberia: 'Perfil Solista',
+      propietario: 'Barbero Solista',
+      estadoLicencia: 'Activa',
+      sedeId: 'independent-1',
+      barberSupplies: [{
+        id: 'independent-supply',
+        name: 'Aceite',
+        quantity: 1,
+        price: 5000,
+        purchasedAt: '2026-10-20'
+      }]
+    }]
+  });
+
+  fireEvent.click(screen.getByRole('button', { name: 'Inteligencia Agregada de Insumos (Consumo de Red)' }));
+
+  expect(screen.getByText(/24\.000/)).toBeInTheDocument();
+  expect(screen.getByText(/Administrador · Barbero de sede/)).toBeInTheDocument();
+  expect(screen.getByText('2026-11-12')).toBeInTheDocument();
+  expect(screen.getByText('2026-11-18')).toBeInTheDocument();
+
+  fireEvent.change(screen.getByLabelText('Periodo de inteligencia de insumos'), {
+    target: { value: 'day' }
+  });
+  fireEvent.change(screen.getByLabelText('Día de inteligencia de insumos'), {
+    target: { value: '2026-11-18' }
+  });
+  expect(screen.getAllByText(/4\.000/).length).toBeGreaterThan(0);
+
+  fireEvent.change(screen.getByLabelText('Periodo de inteligencia de insumos'), {
+    target: { value: 'all_time' }
+  });
+  expect(screen.getByText(/29\.000/)).toBeInTheDocument();
+
+  fireEvent.change(screen.getByLabelText('Periodo de inteligencia de insumos'), {
+    target: { value: 'month' }
+  });
+  fireEvent.change(screen.getByLabelText('Mes de inteligencia de insumos'), {
+    target: { value: '2026-10' }
+  });
+  expect(screen.getAllByText(/5\.000/).length).toBeGreaterThan(0);
+  fireEvent.change(screen.getByLabelText('Mes de inteligencia de insumos'), {
+    target: { value: '2026-11' }
+  });
+  fireEvent.change(screen.getByLabelText('Precio proveedor COP Barbero Uno Pomada'), {
+    target: { value: '8000' }
+  });
+  fireEvent.change(screen.getByLabelText('Precio sugerido COP Barbero Uno Pomada'), {
+    target: { value: '9000' }
+  });
+  expect(screen.getByLabelText('Ahorro estimado Barbero Uno Pomada')).toHaveTextContent('2.000');
+  expect(screen.getByLabelText('Margen estimado desarrollador Barbero Uno Pomada')).toHaveTextContent('2.000');
+});
+
 test('filter finds accounts by linked site', () => {
   renderTable();
 

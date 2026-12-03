@@ -1180,7 +1180,11 @@ export default function App() {
         showChairRent: Boolean(staff?.show_chair_rent ?? localProfile.show_chair_rent ?? false),
         chairRentType: staff?.chair_rent_type ?? localProfile.chair_rent_type ?? 'monthly',
         chairRentValue: Number(staff?.chair_rent_value ?? localProfile.chair_rent_value) || 0,
-        barberSupplies: staff?.barber_supplies ?? localProfile.barber_supplies ?? [],
+        barberSupplies: staff?.barber_supplies
+          ?? staff?.barberSupplies
+          ?? localProfile.barber_supplies
+          ?? localProfile.barberSupplies
+          ?? [],
         personalGoals: staff?.personal_goals ?? localProfile.personal_goals ?? [],
         barberSelfManagement: localProfile.barber_self_management || staff?.barber_self_management || null,
         showPlanInfo: staff?.show_plan_info ?? entity.show_plan_info ?? false,
