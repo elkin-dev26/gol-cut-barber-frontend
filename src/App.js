@@ -2183,7 +2183,6 @@ export default function App() {
             independentWarningUntil={independentWarningUntil}
             currentTime={currentTime}
             onSaveProfileFields={persistUserProfileFields}
-            onSaveProfilePhoto={saveProfilePhoto}
             incentivos={incentivos}
             activeRole={activeRole}
             isDeveloperView={isDeveloperView}
@@ -2465,7 +2464,7 @@ function LogoUploader({ nombre, logo, onChange }) {
   );
 }
 
-function ProfilePhotoUploader({ nombre, photo, onChange, editable = true }) {
+function ProfilePhotoUploader({ nombre, photo, onChange, editable = false }) {
   const handleFileChange = async (event) => {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -3163,7 +3162,7 @@ function VistaCliente({ barberos, tenants, perfilesIndependientes, servicios, ci
   );
 }
 
-function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onEliminarCita, servicios, onCerrarSesion, devConfig, platformDeveloperConfig, onRedeemSubscription, renewalTarget, licenciaVencida, outOfHoursPaused = false, independentWarningUntil, currentTime = Date.now(), onSaveProfileFields, onSaveProfilePhoto, incentivos, activeRole, tenantPrincipal, tenants, isDeveloperView, uiMode = 'full', onAppointmentReceived }) {
+function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onEliminarCita, servicios, onCerrarSesion, devConfig, platformDeveloperConfig, onRedeemSubscription, renewalTarget, licenciaVencida, outOfHoursPaused = false, independentWarningUntil, currentTime = Date.now(), onSaveProfileFields, incentivos, activeRole, tenantPrincipal, tenants, isDeveloperView, uiMode = 'full', onAppointmentReceived }) {
   const [servicioRapido, setServicioRapido] = useState(servicios[0]?.nombre || '');
   const [precioRapido, setPrecioRapido] = useState(servicios[0]?.precio || 25000);
   const [metodoPagoSeleccionado, setMetodoPagoSeleccionado] = useState('efectivo');
@@ -3465,7 +3464,6 @@ function VistaBarbero({ barberoActual, citas, onCrearCita, onActualizarCita, onE
           <ProfilePhotoUploader
             nombre={barberoActual?.nombre || 'barbero'}
             photo={barberoActual?.profilePhoto || ''}
-            onChange={photo => onSaveProfilePhoto(barberoActual, photo)}
             editable={false}
           />
         </div>
@@ -4059,6 +4057,7 @@ function VistaBarberoIndependiente({ perfilIndependiente, setPerfilesIndependien
             nombre={perfilIndependiente.propietario || perfilIndependiente.nombreBarberia}
             photo={perfilIndependiente.profilePhoto || ''}
             onChange={photo => onSaveProfilePhoto(perfilIndependiente, photo)}
+            editable
           />
           <LogoUploader
             nombre={perfilIndependiente.nombreBarberia}
@@ -5251,7 +5250,8 @@ function VistaAdmin({ usuario, tenantActualParaAdmin, citas, onCrearCita, onActu
           <ProfilePhotoUploader
             nombre={tenantActivo?.dueno || tenantActivo?.nombreBarberia || 'administrador'}
             photo={profilePhoto}
-            onChange={photo => onSaveProfilePhoto(tenantActivo, photo)}
+            onChange={usuario?.role === 'admin' ? photo => onSaveProfilePhoto(tenantActivo, photo) : undefined}
+            editable={usuario?.role === 'admin'}
           />
           {!isBasicMode && <LogoUploader nombre={tenantActivo?.nombreBarberia || 'la barbería'} logo={logo} onChange={onLogoChange} />}
         </div>

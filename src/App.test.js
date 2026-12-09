@@ -42,6 +42,7 @@ const simularProcesamientoFotoPerfil = () => {
     }
   };
   const drawImage = jest.fn();
+  let encodedPhotoRevision = 0;
   jest.spyOn(window, 'Image').mockImplementation(() => image);
   Object.defineProperty(URL, 'createObjectURL', {
     configurable: true,
@@ -57,7 +58,8 @@ const simularProcesamientoFotoPerfil = () => {
   });
   jest.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(function (callback) {
     const blobSize = this.width === 512 ? 121 * 1024 : 110 * 1024;
-    callback(new Blob([new Uint8Array(blobSize)], { type: 'image/jpeg' }));
+    const revision = this.width === 512 ? encodedPhotoRevision : ++encodedPhotoRevision;
+    callback(new Blob([new Uint8Array(blobSize).fill(revision)], { type: 'image/jpeg' }));
   });
   return { drawImage, image };
 };
@@ -833,6 +835,7 @@ test('el independiente ve el espacio de autogestión cuando el desarrollador lo 
     estadoLicencia: 'Activa',
     isIndefinite: true,
     serviciosPropios: [{ id: 'service-1', nombre: 'Corte', precio: 30000 }],
+    profilePhoto: 'data:image/jpeg;base64,cGhvdG8=',
     barberSelfManagement: {
       enabled: true,
       hidden: false,
@@ -848,6 +851,54 @@ test('el independiente ve el espacio de autogestión cuando el desarrollador lo 
   expect(screen.getByRole('region', { name: 'Espacio de autogestión' })).toBeInTheDocument();
   expect(screen.getByText(/Este espacio fue habilitado por el desarrollador/)).toBeInTheDocument();
   expect(screen.queryByRole('region', { name: 'Espacio de insumos' })).not.toBeInTheDocument();
+  expect(screen.getByRole('img', { name: 'Foto de perfil de Barbero Uno' })).toHaveAttribute('src', 'data:image/jpeg;base64,cGhvdG8=');
+  expect(screen.getByLabelText(/Cargar foto de perfil/)).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Quitar foto' })).toBeInTheDocument();
+});
+
+test('el barbero independiente puede subir, reemplazar y quitar su foto de perfil', async () => {
+  simularProcesamientoFotoPerfil();
+  const initialPhoto = 'data:image/jpeg;base64,cGhvdG8=';
+  localStorage.setItem('gol_cut_perfiles_independientes', JSON.stringify([{
+    id: 'indep-1',
+    nombreBarberia: 'Perfil Solista',
+    propietario: 'Barbero Uno',
+    username: 'independiente',
+    clave: 'solo2026',
+    estadoLicencia: 'Activa',
+    isIndefinite: true,
+    serviciosPropios: [],
+    profilePhoto: initialPhoto
+  }]));
+
+  render(<App />);
+  iniciarSesion('independiente', 'solo2026');
+
+  const photoInput = screen.getByLabelText(/Cargar foto de perfil/);
+  const firstFile = new File([new Uint8Array(2 * 1024 * 1024)], 'first.webp', { type: 'image/webp' });
+  fireEvent.change(photoInput, { target: { files: [firstFile] } });
+
+  let savedPhoto;
+  await waitFor(() => {
+    const profiles = JSON.parse(localStorage.getItem('gol_cut_perfiles_independientes'));
+    savedPhoto = profiles[0].profilePhoto;
+    expect(savedPhoto).toMatch(/^data:image\/jpeg;base64,/);
+    expect(savedPhoto).not.toBe(initialPhoto);
+  });
+
+  const replacementFile = new File([new Uint8Array(2 * 1024 * 1024)], 'replacement.png', { type: 'image/png' });
+  fireEvent.change(photoInput, { target: { files: [replacementFile] } });
+  await waitFor(() => {
+    const profiles = JSON.parse(localStorage.getItem('gol_cut_perfiles_independientes'));
+    expect(profiles[0].profilePhoto).not.toBe(savedPhoto);
+  });
+
+  fireEvent.click(screen.getByRole('button', { name: 'Quitar foto' }));
+  await waitFor(() => {
+    const profileOverrides = JSON.parse(localStorage.getItem('gol_cut_profile_overrides_v1'));
+    expect(profileOverrides['indep-1'].profile_photo).toBe('');
+  });
+  expect(screen.queryByRole('img', { name: 'Foto de perfil de Barbero Uno' })).not.toBeInTheDocument();
 });
 
 test('los perfiles con administrador e independiente pueden cargar y conservar su logo', async () => {
@@ -904,6 +955,35 @@ test('la foto de perfil del ADM persiste al recargar la vista', async () => {
   render(<App />);
   iniciarSesion('admin', 'admin123');
   expect(screen.getByRole('img', { name: /Foto de perfil de/ }).getAttribute('src')).toMatch(/^data:image\/jpeg;base64,/);
+});
+
+test('el ADM puede reemplazar y quitar su foto de perfil', async () => {
+  simularProcesamientoFotoPerfil();
+  render(<App />);
+  iniciarSesion('admin', 'admin123');
+
+  const photoInput = screen.getByLabelText(/Cargar foto de perfil/);
+  fireEvent.change(photoInput, {
+    target: { files: [new File(['first'], 'first.jpg', { type: 'image/jpeg' })] }
+  });
+  await waitFor(() => {
+    expect(screen.getByRole('img', { name: /Foto de perfil de/ }).getAttribute('src')).toMatch(/^data:image\/jpeg;base64,/);
+  });
+  const firstPhoto = screen.getByRole('img', { name: /Foto de perfil de/ }).getAttribute('src');
+
+  fireEvent.change(photoInput, {
+    target: { files: [new File(['replacement'], 'replacement.png', { type: 'image/png' })] }
+  });
+  await waitFor(() => {
+    expect(screen.getByRole('img', { name: /Foto de perfil de/ }).getAttribute('src')).not.toBe(firstPhoto);
+  });
+
+  fireEvent.click(screen.getByRole('button', { name: 'Quitar foto' }));
+  await waitFor(() => {
+    const tenants = JSON.parse(localStorage.getItem('gol_cut_tenants'));
+    expect(tenants.find(tenant => tenant.id === 't1').profilePhoto).toBe('');
+  });
+  expect(screen.queryByRole('img', { name: /Foto de perfil de/ })).not.toBeInTheDocument();
 });
 
 test('el desarrollador puede revisar, reemplazar y quitar logos de sedes y perfiles independientes', async () => {
