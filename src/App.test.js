@@ -1,7 +1,11 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import App from './App';
+import App, { getSaasPlanComponents, normalizeUserProfileFields } from './App';
 
 const clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+const urlMethodDescriptors = {
+  createObjectURL: Object.getOwnPropertyDescriptor(URL, 'createObjectURL'),
+  revokeObjectURL: Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL')
+};
 
 beforeEach(() => {
   localStorage.clear();
@@ -11,6 +15,10 @@ beforeEach(() => {
 
 afterEach(() => {
   jest.restoreAllMocks();
+  Object.entries(urlMethodDescriptors).forEach(([name, descriptor]) => {
+    if (descriptor) Object.defineProperty(URL, name, descriptor);
+    else delete URL[name];
+  });
   if (clipboardDescriptor) {
     Object.defineProperty(navigator, 'clipboard', clipboardDescriptor);
   } else {
@@ -24,6 +32,199 @@ const iniciarSesion = (usuario, clave) => {
   fireEvent.change(screen.getByPlaceholderText('••••••••'), { target: { value: clave } });
   fireEvent.click(screen.getByRole('button', { name: 'Validar Sesión' }));
 };
+
+const simularProcesamientoFotoPerfil = () => {
+  const image = {
+    naturalWidth: 800,
+    naturalHeight: 1200,
+    set src(value) {
+      this.onload();
+    }
+  };
+  const drawImage = jest.fn();
+  jest.spyOn(window, 'Image').mockImplementation(() => image);
+  Object.defineProperty(URL, 'createObjectURL', {
+    configurable: true,
+    value: jest.fn(() => 'blob:foto-perfil')
+  });
+  Object.defineProperty(URL, 'revokeObjectURL', {
+    configurable: true,
+    value: jest.fn()
+  });
+  jest.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+    fillRect: jest.fn(),
+    drawImage
+  });
+  jest.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(function (callback) {
+    const blobSize = this.width === 512 ? 121 * 1024 : 110 * 1024;
+    callback(new Blob([new Uint8Array(blobSize)], { type: 'image/jpeg' }));
+  });
+  return { drawImage, image };
+};
+
+test('normaliza los booleanos del perfil sin serializar el estado de autogestión', () => {
+  const profileFields = normalizeUserProfileFields({
+    barber_self_management: {
+      enabled: true,
+      hidden: false,
+      expiresAt: '2026-12-31T00:00:00.000Z'
+    },
+    out_of_hours_paused: false,
+    show_chair_rent: 'true',
+    independent_warning_until: '2026-12-31T00:00:00.000Z',
+    chair_rent_type: 'monthly'
+  });
+
+  expect(profileFields).toEqual({
+    barber_self_management: true,
+    out_of_hours_paused: false,
+    show_chair_rent: true,
+    independent_warning_until: '2026-12-31T00:00:00.000Z',
+    chair_rent_type: 'monthly'
+  });
+  expect(typeof profileFields.barber_self_management).toBe('boolean');
+});
+
+test('aplica componentes SaaS de planes Básico y Superior por rol', () => {
+  expect(getSaasPlanComponents({ name: 'Perfil Independiente Básico' }, 'independent')).toEqual({
+    tier: 'basic',
+    uiMode: 'basic',
+    suppliesEnabled: false
+  });
+  expect(getSaasPlanComponents({ name: 'Perfil Independiente Superior' }, 'independent')).toEqual({
+    tier: 'superior',
+    uiMode: 'full',
+    suppliesEnabled: true
+  });
+  expect(getSaasPlanComponents({ name: 'ADM Básico' }, 'barbershop')).toEqual({
+    tier: 'basic',
+    uiMode: 'basic',
+    suppliesEnabled: false
+  });
+});
+
+test('el canje de PIN muestra solo barberías ADM y perfiles independientes', () => {
+  localStorage.setItem('gol_cut_tenants', JSON.stringify([{
+    id: 'shop-1',
+    nombreBarberia: 'Barbería ADM',
+    estadoLicencia: 'Activa',
+    usernameAdmin: 'admin',
+    passwordAdmin: 'admin123'
+  }]));
+  localStorage.setItem('gol_cut_barberos', JSON.stringify([{
+    id: 'barber-1',
+    nombre: 'Barbero normal',
+    username: 'barbero',
+    sedeId: 'shop-1'
+  }]));
+  localStorage.setItem('gol_cut_perfiles_independientes', JSON.stringify([{
+    id: 'independent-1',
+    nombreBarberia: 'Perfil independiente',
+    propietario: 'Barbero solo',
+    estadoLicencia: 'Activa',
+    username: 'solo'
+  }]));
+
+  render(<App />);
+  iniciarSesion('elkin-dev26', 'elkin2026');
+
+  const activationTarget = screen.getByLabelText('Cuenta para activar');
+  const targetNames = Array.from(activationTarget.options).map(option => option.textContent);
+  expect(targetNames).toEqual(expect.arrayContaining([
+    expect.stringContaining('Barbería ADM'),
+    expect.stringContaining('Perfil independiente')
+  ]));
+  expect(targetNames.some(name => name.includes('Barbero normal'))).toBe(false);
+
+  const newsSummary = screen.getByText(/Novedades de barberos/);
+  const newsSection = newsSummary.closest('details');
+  expect(newsSection).not.toHaveAttribute('open');
+  fireEvent.click(newsSummary);
+  expect(newsSection).toHaveAttribute('open');
+});
+
+test('el administrador solo administra autogestión de barberos con permiso habilitado para la sede', async () => {
+  localStorage.setItem('gol_cut_tenants', JSON.stringify([{
+    id: 'shop-1',
+    nombreBarberia: 'Sede Central',
+    estadoLicencia: 'Activa',
+    isIndefinite: true,
+    barberSelfManagementEnabled: true,
+    usernameAdmin: 'admin',
+    passwordAdmin: 'admin123'
+  }]));
+  localStorage.setItem('gol_cut_barberos', JSON.stringify([{
+    id: 'barber-1',
+    nombre: 'Barbero Uno',
+    username: 'barbero',
+    sedeId: 'shop-1',
+    active: true,
+    barberSelfManagement: { enabled: false, hidden: false, paused: false, blocked: false }
+  }]));
+
+  render(<App />);
+  iniciarSesion('admin', 'admin123');
+  fireEvent.click(screen.getByRole('button', { name: 'Barberos & Sillas' }));
+
+  const permissionSwitch = screen.getByRole('checkbox', {
+    name: 'Autogestión / nivel superior para Barbero Uno'
+  });
+  expect(permissionSwitch).not.toBeChecked();
+  fireEvent.click(permissionSwitch);
+
+  await waitFor(() => expect(permissionSwitch).toBeChecked());
+  expect(JSON.parse(localStorage.getItem('gol_cut_profile_overrides_v1'))['barber-1'].barber_self_management)
+    .toEqual(expect.objectContaining({ enabled: true }));
+});
+
+test('oculta el control individual si el desarrollador no habilitó el permiso de sede', () => {
+  localStorage.setItem('gol_cut_tenants', JSON.stringify([{
+    id: 'shop-1',
+    nombreBarberia: 'Sede Central',
+    estadoLicencia: 'Activa',
+    isIndefinite: true,
+    barberSelfManagementEnabled: false,
+    usernameAdmin: 'admin',
+    passwordAdmin: 'admin123'
+  }]));
+  localStorage.setItem('gol_cut_barberos', JSON.stringify([{
+    id: 'barber-1',
+    nombre: 'Barbero Uno',
+    username: 'barbero',
+    sedeId: 'shop-1',
+    active: true
+  }]));
+
+  render(<App />);
+  iniciarSesion('admin', 'admin123');
+  fireEvent.click(screen.getByRole('button', { name: 'Barberos & Sillas' }));
+
+  expect(screen.queryByRole('checkbox', {
+    name: 'Autogestión / nivel superior para Barbero Uno'
+  })).not.toBeInTheDocument();
+  expect(screen.getByText('El permiso de autogestión / nivel superior está deshabilitado por el desarrollador para esta sede.')).toBeInTheDocument();
+});
+
+test('el desarrollador persiste y ve el permiso de autogestión en la sede', async () => {
+  localStorage.setItem('gol_cut_tenants', JSON.stringify([{
+    id: 'shop-1',
+    nombreBarberia: 'Sede Central',
+    estadoLicencia: 'Activa',
+    isIndefinite: true,
+    barberSelfManagementEnabled: false
+  }]));
+
+  render(<App />);
+  iniciarSesion('elkin-dev26', 'elkin2026');
+  fireEvent.click(screen.getByRole('button', {
+    name: 'Activar permiso de autogestión para Sede Central'
+  }));
+
+  await waitFor(() => {
+    expect(screen.getByText('Autogestión / nivel superior: Habilitado')).toBeInTheDocument();
+  });
+  expect(JSON.parse(localStorage.getItem('gol_cut_tenant_self_management_permissions_v1'))['shop-1']).toBe(true);
+});
 
 test('mantiene el nombre de la plataforma independiente del nombre de la sede', () => {
   localStorage.setItem('gol_cut_dev_config', JSON.stringify({ nombrePlataforma: 'PLATAFORMA ELEGANTE' }));
@@ -219,7 +420,14 @@ test('renovar desde SuperAdmin conserva estado y guarda turno rápido por sede e
   await waitFor(() => expect(JSON.parse(localStorage.getItem('gol_cut_tenants'))
     .find(tenant => tenant.id === 'shop-1')).toEqual(expect.objectContaining({
     estadoLicencia: 'Activa',
-    quick_turn_enabled: true
+    quick_turn_enabled: true,
+    app_settings: expect.objectContaining({
+      saasMembership: expect.objectContaining({
+        maxBarbers: 4,
+        priceCop: 0,
+        uiMode: 'full'
+      })
+    })
   })));
 
   const independentRow = screen.getAllByRole('row', { name: /Perfil Solista/ })
@@ -545,6 +753,33 @@ test('el consolidado independiente suma citas completadas y cobros walk-in de ho
   });
 });
 
+test('el independiente ve el espacio de autogestión cuando el desarrollador lo habilita', () => {
+  localStorage.setItem('gol_cut_perfiles_independientes', JSON.stringify([{
+    id: 'indep-1',
+    nombreBarberia: 'Perfil Solista',
+    propietario: 'Barbero Uno',
+    username: 'independiente',
+    clave: 'solo2026',
+    estadoLicencia: 'Activa',
+    isIndefinite: true,
+    serviciosPropios: [{ id: 'service-1', nombre: 'Corte', precio: 30000 }],
+    barberSelfManagement: {
+      enabled: true,
+      hidden: false,
+      blocked: false,
+      paused: false,
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString()
+    }
+  }]));
+
+  render(<App />);
+  iniciarSesion('independiente', 'solo2026');
+
+  expect(screen.getByRole('region', { name: 'Espacio de autogestión' })).toBeInTheDocument();
+  expect(screen.getByText(/Este espacio fue habilitado por el desarrollador/)).toBeInTheDocument();
+  expect(screen.queryByRole('region', { name: 'Espacio de insumos' })).not.toBeInTheDocument();
+});
+
 test('los perfiles con administrador e independiente pueden cargar y conservar su logo', async () => {
   const { unmount } = render(<App />);
   iniciarSesion('admin', 'admin123');
@@ -575,6 +810,30 @@ test('los perfiles con administrador e independiente pueden cargar y conservar s
   render(<App />);
   iniciarSesion('independiente', 'solo2026');
   expect(screen.getByAltText('Logo de Barbería Independiente (Solista)')).toBeInTheDocument();
+});
+
+test('la foto de perfil del ADM persiste al recargar la vista', async () => {
+  const { drawImage, image } = simularProcesamientoFotoPerfil();
+  const { unmount } = render(<App />);
+  iniciarSesion('admin', 'admin123');
+  const photoFile = new File([new Uint8Array(2 * 1024 * 1024)], 'profile.webp', { type: 'image/webp' });
+  const photoInput = screen.getByLabelText(/Cargar foto de perfil/);
+  expect(photoInput).toHaveAttribute('accept', 'image/*');
+  fireEvent.change(photoInput, { target: { files: [photoFile] } });
+
+  await waitFor(() => {
+    const tenants = JSON.parse(localStorage.getItem('gol_cut_tenants'));
+    const savedPhoto = tenants.find(tenant => tenant.id === 't1').profilePhoto;
+    expect(savedPhoto).toMatch(/^data:image\/jpeg;base64,/);
+    expect(savedPhoto.length).toBeLessThan(165000);
+  });
+  expect(drawImage).toHaveBeenNthCalledWith(1, image, 0, 200, 800, 800, 0, 0, 512, 512);
+  expect(drawImage).toHaveBeenNthCalledWith(2, image, 0, 200, 800, 800, 0, 0, 448, 448);
+  unmount();
+
+  render(<App />);
+  iniciarSesion('admin', 'admin123');
+  expect(screen.getByRole('img', { name: /Foto de perfil de/ }).getAttribute('src')).toMatch(/^data:image\/jpeg;base64,/);
 });
 
 test('el desarrollador puede revisar, reemplazar y quitar logos de sedes y perfiles independientes', async () => {

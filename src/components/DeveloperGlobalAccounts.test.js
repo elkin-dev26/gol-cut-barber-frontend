@@ -19,37 +19,41 @@ const barbers = [{
   billingCycleDays: 30
 }];
 
-const renderTable = (props = {}) => render(
-  <DeveloperGlobalAccounts
-    tenants={tenants}
-    barbers={barbers}
-    independentProfiles={[]}
-    appointments={[
-      {
-        establecimientoId: 'shop-1',
-        bookingEntityId: 'barber-1',
-        fecha: '2026-11-12',
-        estado: 'completada',
-        precio: 25000
-      },
-      {
-        establecimientoId: 'shop-1',
-        bookingEntityId: 'barber-1',
-        fecha: '2026-11-13',
-        estado: 'cancelada',
-        precio: 15000
-      }
-    ]}
-    currentTime={now}
-    canDelete
-    onToggleStatus={jest.fn()}
-    onHardDelete={jest.fn()}
-    onViewTenant={jest.fn()}
-    onViewIndependent={jest.fn()}
-    onViewBarber={jest.fn()}
-    {...props}
-  />
-);
+const renderTable = (props = {}) => {
+  const result = render(
+    <DeveloperGlobalAccounts
+      tenants={tenants}
+      barbers={barbers}
+      independentProfiles={[]}
+      appointments={[
+        {
+          establecimientoId: 'shop-1',
+          bookingEntityId: 'barber-1',
+          fecha: '2026-11-12',
+          estado: 'completada',
+          precio: 25000
+        },
+        {
+          establecimientoId: 'shop-1',
+          bookingEntityId: 'barber-1',
+          fecha: '2026-11-13',
+          estado: 'cancelada',
+          precio: 15000
+        }
+      ]}
+      currentTime={now}
+      canDelete
+      onToggleStatus={jest.fn()}
+      onHardDelete={jest.fn()}
+      onViewTenant={jest.fn()}
+      onViewIndependent={jest.fn()}
+      onViewBarber={jest.fn()}
+      {...props}
+    />
+  );
+  fireEvent.click(screen.getByText('Control Global de Cuentas y Barberos'));
+  return result;
+};
 
 test('developer accounts show monthly appointment counts and completed revenue', () => {
   renderTable();
@@ -59,6 +63,25 @@ test('developer accounts show monthly appointment counts and completed revenue',
   expect(barberRow).toHaveTextContent('2');
   expect(barberRow).toHaveTextContent(/25\.000/);
   expect(barberRow).toHaveTextContent('Sede Central');
+});
+
+test('developer can enable the self-management entitlement per site', async () => {
+  const onToggleSelfManagementAccess = jest.fn().mockResolvedValue(undefined);
+  renderTable({ onToggleSelfManagementAccess });
+
+  const tenantRow = screen.getAllByRole('row', { name: /Sede Central/ })
+    .find(row => within(row).queryByRole('button', { name: 'Activar permiso de autogestión para Sede Central' }));
+  expect(tenantRow).toHaveTextContent('Autogestión / nivel superior: Deshabilitado');
+  fireEvent.click(within(tenantRow).getByRole('button', {
+    name: 'Activar permiso de autogestión para Sede Central'
+  }));
+
+  await waitFor(() => {
+    expect(onToggleSelfManagementAccess).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'tenant', id: 'shop-1' }),
+      true
+    );
+  });
 });
 
 test('developer supply breakdown filters by month and estimates wholesale savings and profit', () => {
@@ -224,12 +247,44 @@ test('supply intelligence filters day, month, and all-time purchases by barber a
 test('filter finds accounts by linked site', () => {
   renderTable();
 
-  fireEvent.change(screen.getByRole('searchbox', { name: 'Filtrar cuentas por sede o barbero independiente' }), {
+  fireEvent.change(screen.getByRole('searchbox', { name: 'Filtrar cuentas por nombre, responsable o correo' }), {
     target: { value: 'Sede Central' }
   });
 
   expect(screen.getByRole('row', { name: /Barbero Uno/ })).toBeInTheDocument();
   expect(screen.getByRole('row', { name: /Administrador de barbería/ })).toBeInTheDocument();
+});
+
+test('global account filters match account type, responsible email, and active state', () => {
+  renderTable({
+    tenants: [{
+      ...tenants[0],
+      dueno: 'María Gómez',
+      email: 'maria@example.com'
+    }],
+    independentProfiles: [{
+      id: 'independent-1',
+      nombreBarberia: 'Perfil Solista',
+      propietario: 'Barbero Solista',
+      estadoLicencia: 'Activa',
+      sedeId: 'independent-1'
+    }]
+  });
+
+  fireEvent.change(screen.getByRole('searchbox', { name: 'Filtrar cuentas por nombre, responsable o correo' }), {
+    target: { value: 'maria@example.com' }
+  });
+  expect(screen.getByRole('row', { name: /Administrador de barbería/ })).toBeInTheDocument();
+  fireEvent.change(screen.getByRole('searchbox', { name: 'Filtrar cuentas por nombre, responsable o correo' }), {
+    target: { value: '' }
+  });
+  fireEvent.change(screen.getByLabelText('Tipo de cuenta'), { target: { value: 'independent' } });
+  const independentRow = screen.getAllByRole('row', { name: /Perfil Solista/ })
+    .find(row => within(row).queryByRole('button', { name: 'Aplicar / renovar' }));
+  expect(independentRow).toHaveTextContent('Barbero independiente');
+  expect(screen.queryByRole('row', { name: /Administrador de barbería/ })).not.toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText('Estado de cuenta'), { target: { value: 'inactive' } });
+  expect(screen.getByRole('row', { name: /No hay cuentas que coincidan/ })).toBeInTheDocument();
 });
 
 test('definitive deletion is hidden unless enabled and requires both confirmations', async () => {
