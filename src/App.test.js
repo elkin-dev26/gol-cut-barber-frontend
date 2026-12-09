@@ -103,6 +103,47 @@ test('aplica componentes SaaS de planes Básico y Superior por rol', () => {
   });
 });
 
+test('respeta los componentes guardados en cada plan sin perder el nivel del nombre', () => {
+  expect(getSaasPlanComponents({
+    name: 'Perfil Independiente Básico',
+    components: { fullInterface: true, suppliesEnabled: true }
+  }, 'independent')).toEqual({
+    tier: 'basic',
+    uiMode: 'full',
+    suppliesEnabled: true
+  });
+  expect(getSaasPlanComponents({
+    name: 'Perfil Independiente Superior',
+    components: { fullInterface: false, suppliesEnabled: false }
+  }, 'independent')).toEqual({
+    tier: 'superior',
+    uiMode: 'basic',
+    suppliesEnabled: false
+  });
+});
+
+test('el desarrollador puede seleccionar los módulos incluidos en un plan SaaS', () => {
+  render(<App />);
+  iniciarSesion('elkin-dev26', 'elkin2026');
+
+  fireEvent.change(screen.getByLabelText('Rol objetivo del plan'), {
+    target: { value: 'independent' }
+  });
+  fireEvent.change(screen.getByLabelText('Nombre del plan SaaS'), {
+    target: { value: 'Perfil Independiente Superior' }
+  });
+
+  const fullInterface = screen.getByRole('checkbox', { name: 'Interfaz completa del plan' });
+  const supplies = screen.getByRole('checkbox', { name: 'Espacio de insumos del plan' });
+  expect(fullInterface).toBeChecked();
+  expect(supplies).toBeChecked();
+
+  fireEvent.click(fullInterface);
+  fireEvent.click(supplies);
+  expect(fullInterface).not.toBeChecked();
+  expect(supplies).not.toBeChecked();
+});
+
 test('el canje de PIN muestra solo barberías ADM y perfiles independientes', () => {
   localStorage.setItem('gol_cut_tenants', JSON.stringify([{
     id: 'shop-1',
@@ -605,6 +646,35 @@ test('el estado explícito desbloqueado prevalece sobre un indicador de bloqueo 
 
   expect(screen.getByText('Panel Barbero - Elkin Ramírez')).toBeInTheDocument();
   expect(screen.queryByText('La cuenta está bloqueada. Solo el administrador puede volver a activarla.')).not.toBeInTheDocument();
+});
+
+test('el barbero normal ve su foto de perfil, pero no puede cambiarla', () => {
+  const profilePhoto = 'data:image/jpeg;base64,cGhvdG8=';
+  localStorage.setItem('gol_cut_tenants', JSON.stringify([{
+    id: 't1',
+    nombreBarberia: 'Sede Central',
+    estadoLicencia: 'Activa',
+    isIndefinite: true
+  }]));
+  localStorage.setItem('gol_cut_barberos', JSON.stringify([{
+    id: 'barber-1',
+    username: 'elkin',
+    nombre: 'Elkin Ramírez',
+    claveAcceso: 'barbero123',
+    estado: 'Activo',
+    accessBlocked: false,
+    isIndefinite: true,
+    sedeId: 't1',
+    profilePhoto
+  }]));
+
+  render(<App />);
+  iniciarSesion('elkin', 'barbero123');
+
+  expect(screen.getByRole('img', { name: 'Foto de perfil de Elkin Ramírez' })).toHaveAttribute('src', profilePhoto);
+  expect(screen.queryByLabelText(/Cargar foto de perfil/)).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Quitar foto' })).not.toBeInTheDocument();
+  expect(screen.getByText('Solo el administrador puede modificar la foto de perfil.')).toBeInTheDocument();
 });
 
 test('una sede con cero días restantes queda bloqueada y muestra aviso de vencimiento', () => {
